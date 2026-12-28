@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Boot RexOS GUI ELF in QEMU with -vga std, wait for [REXDE] READY, capture QMP screendump -> PNG."""
+"""
+Boot RexOS GUI kernel in QEMU (-vga std, 1280x800x32bpp), capture the live
+desktop screenshot, then send a real PS/2 Tab key via QMP to open the
+frosted-glass Start Menu and capture a second live screenshot!
+"""
 import json
 import os
 import socket
@@ -9,18 +13,52 @@ import tempfile
 import time
 from PIL import Image
 
-def main():
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <kernel.elf> <out.png>", file=sys.stderr)
+
+def qmp_cmd(f, cmd, args=None):
+    payload = {"execute": cmd}
+    if args is not None:
+        payload["arguments"] = args
+    f.write((json.dumps(payload) + "\n").encode())
+    while True:
+        line = f.readline().decode("utf-8", errors="replace").strip()
+        if not line:
+            return {}
+        obj = json.loads(line)
+        if "return" in obj or "error" in obj:
+            return obj
+
+
+def capture_png(f, ppm_path, out_png):
+    if os.path.exists(ppm_path):
+        os.remove(ppm_path)
+    resp = qmp_cmd(f, "screendump", {"filename": ppm_path})
+    if not os.path.exists(ppm_path) or os.path.getsize(ppm_path) == 0:
+        print(f"ERROR: screendump failed. QMP resp: {resp}", file=sys.stderr)
+        sys.exit(1)
+    img = Image.open(ppm_path)
+    w, h = img.size
+    img.save(out_png, "PNG")
+    colors = img.getcolors(maxcolors=300000)
+    unique_colors = len(colors) if colors is not None else 300000
+    print(f"[SCREENSHOT] Captured {out_png} ({w}x{h}, unique_colors={unique_colors})")
+    if w != 1280 or h != 800 or unique_colors < 200:
+        print(f"ERROR: Invalid screenshot ({w}x{h}, colors={unique_colors})", file=sys.stderr)
         sys.exit(1)
 
-    kernel_elf = sys.argv[1]
-    out_png    = sys.argv[2]
-    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as td:
-        qmp_sock = os.path.join(td, "qmp.sock")
-        ppm_path = os.path.join(td, "screen.ppm")
+def main():
+    if len(sys.argv) < 3:
+        print("usage: capture_screenshot.py <kernel.elf> <desktop.png> [startmenu.png]", file=sys.stderr)
+        sys.exit(2)
+
+    kernel_elf = sys.argv[1]
+    out_desk = sys.argv[2]
+    out_start = sys.argv[3] if len(sys.argv) >= 4 else None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        qmp_sock = os.path.join(tmpdir, "qmp.sock")
+        ppm1 = os.path.join(tmpdir, "desk.ppm")
+        ppm2 = os.path.join(tmpdir, "start.ppm")
 
         cmd = [
             "qemu-system-x86_64",
@@ -29,12 +67,12 @@ def main():
             "-m", "256M",
             "-vga", "std",
             "-display", "none",
-            "-serial", "stdio",
-            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
             "-no-reboot",
+            "-serial", "stdio",
+            "-qmp", f"unix:{qmp_sock},server,nowait",
             "-kernel", kernel_elf,
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             ready = False
             deadline = time.time() + 25.0
@@ -52,47 +90,36 @@ def main():
                     break
 
             if not ready:
-                print("ERROR: Did not see [REXDE] READY on serial. Output:", file=sys.stderr)
+                print("ERROR: Did not see [REXDE] READY on serial:", file=sys.stderr)
                 for l in serial_lines[-30:]:
                     print("  ", l, file=sys.stderr)
                 sys.exit(1)
 
-            # Give QEMU display pipeline a short beat to flush LFB
-            time.sleep(0.35)
+            time.sleep(0.45)
 
-            # Connect QMP socket and issue screendump
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(10.0)
             s.connect(qmp_sock)
             f = s.makefile("rwb", buffering=0)
-            greeting = f.readline()
-            f.write((json.dumps({"execute": "qmp_capabilities"}) + "\n").encode())
-            _ = f.readline()
-            f.write((json.dumps({"execute": "screendump", "arguments": {"filename": ppm_path}}) + "\n").encode())
-            resp = f.readline().decode("utf-8", errors="replace").strip()
+            _ = f.readline()  # greeting
+            qmp_cmd(f, "qmp_capabilities")
+
+            capture_png(f, ppm1, out_desk)
+
+            if out_start:
+                # Send real PS/2 Tab key to open the frosted-glass Start Menu!
+                qmp_cmd(f, "send-key", {"keys": [{"type": "qcode", "data": "tab"}]})
+                time.sleep(0.6)
+                capture_png(f, ppm2, out_start)
+
             s.close()
-
-            if not os.path.exists(ppm_path) or os.path.getsize(ppm_path) == 0:
-                print(f"ERROR: screendump failed. QMP resp: {resp}", file=sys.stderr)
-                sys.exit(1)
-
-            img = Image.open(ppm_path)
-            w, h = img.size
-            img.save(out_png, "PNG")
-
-            # Verify non-blank rich pixel variance
-            colors = img.getcolors(maxcolors=200000)
-            unique_colors = len(colors) if colors is not None else 200000
-            print(f"[SCREENSHOT] Captured {out_png} ({w}x{h}, unique_colors={unique_colors})")
-            if w != 1024 or h != 768 or unique_colors < 10:
-                print(f"ERROR: Invalid screenshot dimensions ({w}x{h}) or low variance ({unique_colors})", file=sys.stderr)
-                sys.exit(1)
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
 
 if __name__ == "__main__":
     main()

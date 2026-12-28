@@ -136,7 +136,7 @@ build-gui-x86_64: $(X86_GUI_ELF)
 
 screenshot-x86_64: build-gui-x86_64
 	@mkdir -p screenshots
-	@python3 tools/capture_screenshot.py $(X86_GUI_ELF) screenshots/rexde-x86_64.png
+	@python3 tools/capture_screenshot.py $(X86_GUI_ELF) screenshots/rexos-desktop.png screenshots/rexos-startmenu.png
 
 run-gui-x86_64: build-gui-x86_64
 	qemu-system-x86_64 -machine q35 -cpu max -m 256M -vga std -serial stdio -kernel $(X86_GUI_ELF)

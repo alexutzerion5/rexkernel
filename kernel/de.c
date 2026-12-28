@@ -155,8 +155,8 @@ void de_init(void) {
     g_dark_mode = true;
     g_wallpaper_id = WP_BLOOM_BLUE;
     g_start_open = false;
-    g_mouse_x = (int32_t)(gfx_width() / 2U);
-    g_mouse_y = (int32_t)(gfx_height() / 2U);
+    g_mouse_x = 760;
+    g_mouse_y = 530;
     g_mouse_left = false;
     g_drag_win = -1;
     g_resize_win = -1;

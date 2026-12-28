@@ -265,7 +265,7 @@ void de_apps_init(void) {
     term_run_cmd("uname");
     term_run_cmd("date");
     term_run_cmd("ls /home/alex");
-    term_run_cmd("mem");
+    term_run_cmd("uptime");
 
     paint_seed_canvas();
 }
