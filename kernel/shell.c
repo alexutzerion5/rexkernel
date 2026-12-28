@@ -93,12 +93,12 @@ int rexsh_exec(rexsh_state_t *sh, const char *cmdline) {
     }
 
     if (kstrcmp(cmd, "uname") == 0) {
-        sh_printf(sh, "RexOS 0.3.0 rexkernel %s bare-metal\n", hal_arch_name());
+        sh_printf(sh, "RexOS 0.4.0 rexkernel %s bare-metal\n", hal_arch_name());
         return 0;
     }
 
     if (kstrcmp(cmd, "version") == 0) {
-        sh_printf(sh, "RexOS v0.3.0 (rexkernel + RexDE) [%s]\n", hal_arch_name());
+        sh_printf(sh, "RexOS v0.4.0 (rexkernel + RexDE) [%s]\n", hal_arch_name());
         return 0;
     }
 

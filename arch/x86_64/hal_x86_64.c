@@ -527,6 +527,8 @@ void hal_fb_present(const uint32_t *backbuffer, uint32_t width, uint32_t height)
 #define PS2_CMD    0x64
 
 static bool    g_shift_down = false;
+static bool    g_ctrl_down  = false;
+static bool    g_alt_down   = false;
 static bool    g_ext_prefix = false;
 static uint8_t g_mouse_cycle = 0;
 static uint8_t g_mouse_pkt[3];
@@ -616,6 +618,10 @@ bool hal_input_poll(hal_input_event_t *out) {
 
     if (!ext && (data == 0x2A || data == 0x36)) { g_shift_down = true;  return false; }
     if (!ext && (data == 0xAA || data == 0xB6)) { g_shift_down = false; return false; }
+    if (data == 0x1D) { g_ctrl_down = true;  return false; }
+    if (data == 0x9D) { g_ctrl_down = false; return false; }
+    if (data == 0x38) { g_alt_down  = true;  }
+    if (data == 0xB8) { g_alt_down  = false; }
 
     bool released = (data & 0x80) != 0;
     uint8_t sc    = data & 0x7F;
@@ -623,6 +629,8 @@ bool hal_input_poll(hal_input_event_t *out) {
     out->scancode = sc;
     out->pressed  = !released;
     out->extended = ext;
+    out->ctrl     = g_ctrl_down;
+    out->alt      = g_alt_down;
     out->ascii    = (released || ext) ? 0 : scancode_to_ascii(sc, g_shift_down);
     return true;
 }

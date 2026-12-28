@@ -1,39 +1,55 @@
-# RexOS v0.3.0 / rexkernel
+# RexOS v0.4.0 / rexkernel
 
-A bare-metal, multi-architecture operating system and Windows 11-grade compositing desktop environment (`RexDE v2`) built from scratch in C23 and hand-tuned GAS assembly for **`x86_64`** and **`aarch64`** (with an extensible `riscv64` HAL porting contract).
+A bare-metal, multi-architecture operating system and Windows 11-class compositing desktop environment (**RexDE v3**) written from scratch in C23 and GAS assembly — targeting **x86_64** and **aarch64** (with an extensible HAL and `riscv64` porting contract), compiled with Clang 19 + LLD at `-Wall -Wextra -Werror` (zero warnings).
 
-![RexOS v0.3.0 Desktop](screenshots/rexos-desktop.png)
-![RexOS v0.3.0 Frosted-Glass Start Menu](screenshots/rexos-startmenu.png)
+![RexOS v0.4.0 Desktop — SMP 4-Core, Intel E1000 TCP/IP, FAT32 Disk, Ring 3 ELF64](screenshots/rexos-v04-desktop.png)
 
-## Highlights (v0.3.0)
+![RexOS v0.4.0 UX — Live Start Menu Search & Acrylic Quick Settings Flyout](screenshots/rexos-v04-ux.png)
 
-### Windows 11-Grade Desktop Environment (`RexDE v2`)
-- **Anti-Aliased TrueType Fonts**: Build-time baked 8-bit alpha glyph atlases (`tools/bake_fonts.py`) using **Selawik** (metric-compatible Segoe UI at 12px/14px/14px-Semibold/18px-Semibold) and **DejaVuSansMono** (13px).
-- **Procedural Bloom Wallpaper**: Smooth, FPU-free integer fixed-point Windows 11 Bloom folded-silk wallpaper at `1280×800×32bpp` (plus *Midnight Slate* and *Warm Sunset* themes switchable live in Settings).
-- **Real Frosted Glass (Acrylic/Mica) & Soft Shadows**: Fast 2-pass separable box blur (`gfx_blur_rect`), translucent tint overlays, luminous 1px top/outer rims, anti-aliased rounded corners, and multi-pass drop shadows.
-- **Desktop Shell**: Left-column desktop shortcut icons, centered 48px frosted-glass taskbar with Search pill, active app indicators, live system tray + hardware RTC clock, and a working frosted-glass **Start Menu** (toggled via Start button or `Tab`/`Super`).
-- **7 Working Interactive Apps** backed by real kernel state:
-  1. **File Explorer**: Sidebar navigation, breadcrumb bar, `Up` / `+ File`, live VFS browsing, click-to-open in Notepad.
-  2. **Notepad**: Multi-line editable text editor with PS/2 keyboard typing, caret, and `Save` directly to VFS.
-  3. **Calculator**: Windows 11 Calculator with expression line, 18px bold display, full 5×4 keypad, and keyboard support.
-  4. **Task Manager**: Live emerald CPU telemetry sparkline, PMM + 1 EB RAM architecture card, 8-class Slab cache bars, and active scheduler thread table.
-  5. **Windows Terminal (`rexsh`)**: Tabbed terminal running real kernel shell commands (`uname`, `date`, `ls`, `cat`, `write`, `mkdir`, `rm`, `ps`, `mem`, `uptime`, `bench`, `hexdump`, `clear`).
-  6. **Paint**: 2D drawing canvas with 8-color swatch bar, S/M/L brush sizes, `Clear`, and click-and-drag mouse painting.
-  7. **Settings**: Live **Dark / Light Mode** switcher, Wallpaper picker, **16K Display Profiles** viewer, and **1 EB RAM** / system info.
+## What's in RexOS v0.4.0
 
-### Core Kernel & OS Internals
-- **1 EB (`2^60` bytes / 1024 PB) RAM Architecture**: O(1) 2-level hierarchical bitmap boot PMM + sparse 60-bit multi-zone physical memory manager (`pmm_zone_t`) supporting `4 KiB`, `2 MiB`, and `1 GiB` huge-page descriptors up to `0x1000000000000000ULL`, paired with 5-level `LA57` VMM metadata (`vmm_caps_t`, `vmm_va_indices_5lvl`).
-- **16K Display (`15360×8640`) & DPI Scaling**: Resolution-independent 64-bit stride/offset framebuffer engine (`(uint64_t)y * pitch_bytes + x * 4`), DPI scale factor (`scale_x100`, 1x–8x), and display profiles from `1280×800` up to `15360×8640` (530,841,600 bytes/frame) with zero 32-bit overflow.
-- **Native ELF64 Loader (`kernel/elf.c`)**: Validates ELF64 headers and `PT_LOAD` segments, allocates PMM frames, copies code/zeroes `.bss`, syncs instruction cache on `aarch64`, executes loaded entry points, and unloads with zero leaks.
-- **Real Hardware RTC & Uptime**: CMOS RTC (`0x70`/`0x71`) on `x86_64` and PL031 RTC (`0x09010000`) on `aarch64`, plus monotonic `hal_uptime_ms()` backed by `RDTSC` / `CNTVCT_EL0`.
-- **Concurrency & Scheduling**: 64-byte cache-line-aligned ticket spinlocks, lock-free SPSC & Vyukov MPSC ring buffers, 8-class 64B-aligned Slab allocator, O(1) 64-level priority-bitmap scheduler with callee-saved GAS context switching, and fast `SYSCALL` / `SVC #0` dispatch.
+### Core Kernel (`rexkernel`)
+- **Multi-Arch Boot & HAL (`arch/x86_64/`, `arch/aarch64/`)**: Multiboot1 to 64-bit Long Mode, 64-bit GDT + TSS (`LTR`), 48-vector IDT, 8259 PIC remap + **100 Hz PIT IRQ0** preemptive timer, COM1 UART, `RDTSC`, CMOS RTC on `x86_64`; EL2->EL1 entry, `VBAR_EL1`, PL011 UART, `CNTVCT_EL0`, PL031 RTC on `aarch64`.
+- **True Ring 3 (`CPL=3`) Userspace ELF64 (`kernel/user.c`, `kernel/elf.c`)**: Isolated user-accessible pages (`PTE_USER`), `IRETQ` entry into Ring 3 (`CS=0x23`, `SS=0x1B`), and dual-mode hardware `SYSCALL`/`SYSRET` (`SYS_WRITE`, `SYS_GETPID`, `SYS_EXIT`) — verified by an ELF64 userspace binary that checks its own `CS & 3 == 3`, invokes 3 hardware syscalls, and exits cleanly with code `42`.
+- **ACPI MADT SMP Multi-Core Discovery (`kernel/acpi.c`)**: Parses ACPI RSDP -> RSDT/XSDT -> MADT (`APIC`) + CPUID topology to discover all CPUs under `-smp 4`, exposed via `/proc/cpuinfo`, `lscpu`, and Task Manager.
+- **1 EB (`2^60` B) Memory Architecture (`kernel/pmm.c`, `kernel/slab.c`, `kernel/vmm.c`)**: O(1) 2-level bitmap PMM + 60-bit sparse multi-zone allocator (1 GiB huge pages up to 1 EB), 64-byte cache-line-aligned 8-class Slab allocator (16 B..2048 B), and 4-level/LA57-ready VMM.
+- **Concurrency & Scheduling (`kernel/sched.c`, `kernel/ringbuf.c`)**: Ticket spinlocks, lock-free SPSC & Vyukov MPSC ring buffers, and O(1) 64-level priority-bitmap scheduler.
 
-## Building & Running
+### Persistent Storage & Bootable ISO
+- **ATA PIO Block Driver (`kernel/ata.c`)**: LBA28/LBA48 sector read/write/flush + `IDENTIFY` on `x86_64`, with a FAT32-formatted RAM-disk fallback when no IDE drive is attached (including `aarch64`).
+- **FAT32 Filesystem (`kernel/fat32.c`)**: Full BPB/MBR parsing, FAT cluster allocation/freeing, 8.3 + LFN read, directory listing, file read/write/create/delete, and `mkdir`, mounted seamlessly at `/disk` inside VFS (`kernel/vfs.c`). Verified across two separate QEMU reboots + host `mtools`.
+- **Bootable GRUB ISO (`build/rexos.iso`)**: Multiboot ISO built via `grub-mkrescue` offering both **RexDE Desktop** and **Self-Test & Benchmarks** entries.
 
-Requires `clang`, `ld.lld`, `llvm-objcopy`, `make`, `qemu-system-x86_64`, `qemu-system-aarch64`, and `python3` (with Pillow for font baking / screenshots).
+### Real Networking (PCI + Intel E1000 + TCP/IP)
+- **PCI Bus Enumerator (`kernel/pci.c`)**: `0xCF8`/`0xCFC` bus discovery & Bus Master enabling (`lspci`).
+- **Intel E1000 NIC Driver (`kernel/e1000.c`)**: PCI `8086:100E` MMIO BAR0 driver, EEPROM/RAL0 MAC discovery, 32-entry RX/TX descriptor rings.
+- **Network Stack (`kernel/net.c`)**: Ethernet II, ARP + cache, IPv4 + RFC 1071 checksum, ICMP Echo Request/Reply (`ping`), UDP + full DHCP client (`DISCOVER -> OFFER -> REQUEST -> ACK`), and TCP client (`httpget`).
+
+### RexDE v3 — Windows 11-Class Compositing Desktop (`kernel/de.c`, `kernel/de_apps.c`)
+- **16K-Ready Display Engine**: Live `1280x800x32bpp` Bochs VBE framebuffer with 64-bit stride & DPI scaling validated up to `15360x8640` (16K UHD, 8x DPI).
+- **Windows 11 UX**: Baked anti-aliased TrueType fonts, procedural **Bloom** / **Midnight Slate** / **Warm Sunset** wallpapers, 2-pass separable Acrylic frosted-glass taskbar, **Live Start Menu Search** (filters apps & `/disk` FAT32 files in real time), **Quick Settings Acrylic flyout** (live E1000 IP, Dark/Light theme, Wallpaper, FAT32 status, Brightness & Volume sliders), **Desktop & File Explorer right-click context menus**, **Window Edge Snapping + translucent snap preview** (drag or `Alt+Left/Right/Up`), **Alt+Tab Acrylic window switcher**, and **Ctrl+C / Ctrl+V shared clipboard**.
+- **7 Working Apps**: **Windows Terminal (`rexsh`)**, **File Explorer** (with live `/disk` FAT32, `+ File`, `+ Dir`, `Del`), **Task Manager** (4-core SMP bars, E1000 NIC, FAT32 disk, Ring 3 status, 1 EB RAM, Slab), **Notepad**, **Calculator**, **Paint**, and **Settings**.
+
+## Build, Test & Run
 
 ```bash
-make clean && make test   # Build & run all 15 self-tests + microbenchmarks on x86_64 and aarch64
-make run-gui-x86_64       # Boot RexOS v0.3.0 / RexDE v2 interactively at 1280x800 in QEMU
-make screenshot-x86_64    # Capture live QEMU desktop + Start Menu PNGs
+# Build and run all 20 kernel & OS self-tests on both x86_64 (-smp 4) and aarch64
+make clean && make test
+
+# Create 34 MiB FAT32 disk image and verify real cross-reboot persistence across two QEMU boots
+make disk
+make test-disk
+
+# Verify live Intel E1000 DHCP + ICMP ping + TCP HTTP GET in QEMU SLIRP
+make test-net
+
+# Build bootable GRUB ISO (build/rexos.iso) and verify QEMU CD-ROM boot
+make iso
+make test-iso
+
+# Boot RexDE v3 interactively in QEMU (with FAT32 disk & E1000 NIC)
+make run-gui-x86_64
+
+# Capture live 1280x800 QEMU screenshots
+make screenshot-x86_64
 ```

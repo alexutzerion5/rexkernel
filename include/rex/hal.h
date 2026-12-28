@@ -143,6 +143,10 @@ typedef enum hal_input_type {
 #define HAL_KEY_RIGHT  0x4DU
 #define HAL_KEY_DEL    0x53U
 #define HAL_KEY_SUPER  0x5BU
+#define HAL_KEY_F2     0x3CU
+#define HAL_KEY_F3     0x3DU
+#define HAL_KEY_LALT   0x38U
+#define HAL_KEY_LCTRL  0x1DU
 
 typedef struct hal_input_event {
     hal_input_type_t type;
@@ -150,6 +154,8 @@ typedef struct hal_input_event {
     char             ascii;
     bool             pressed;
     bool             extended;
+    bool             ctrl;
+    bool             alt;
     int16_t          dx;
     int16_t          dy;
     uint8_t          buttons; /* bit 0: left, bit 1: right, bit 2: middle */

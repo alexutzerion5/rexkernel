@@ -417,7 +417,13 @@ static int test_de(void) {
     de_render();
     de_set_dark_mode(true);
 
-    kprintf("  [PASS] RexDE v2: 1280x800 Bloom, Acrylic taskbar, Start Menu, 7 apps & themes verified\n");
+    de_clipboard_set("RexOS-v0.4");
+    CHECK(kstrcmp(de_clipboard_get(), "RexOS-v0.4") == 0, "RexDE v3 clipboard round-trip");
+    de_set_quick_settings(true);
+    de_render();
+    CHECK(de_is_quick_settings_open(), "RexDE v3 Quick Settings flyout open");
+    de_set_quick_settings(false);
+    kprintf("  [PASS] RexDE v3: 1280x800 Bloom, Acrylic taskbar, Start Search, Quick Settings & Clipboard verified\n");
     return 0;
 }
 

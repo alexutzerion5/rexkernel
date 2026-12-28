@@ -266,7 +266,7 @@ void vfs_init(void) {
     char os_rel[256];
     ksnprintf(os_rel, sizeof(os_rel),
         "NAME=\"RexOS\"\n"
-        "VERSION=\"0.3.0\"\n"
+        "VERSION=\"0.4.0\"\n"
         "KERNEL=\"rexkernel\"\n"
         "ARCH=\"%s\"\n"
         "DESKTOP=\"RexDE\"\n",
@@ -275,7 +275,7 @@ void vfs_init(void) {
     seed_text_file("/etc/hostname", "rexos\n");
 
     seed_text_file("/home/alex/welcome.txt",
-        "RexOS v0.3.0 on rexkernel\n"
+        "RexOS v0.4.0 on rexkernel\n"
         "--------------------------------------\n"
         "Windows 11-grade bare-metal multi-arch OS:\n"
         "  Targets: x86_64 + aarch64\n"

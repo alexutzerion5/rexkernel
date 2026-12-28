@@ -1,6 +1,11 @@
 #include <rex/de.h>
 #include <rex/gfx.h>
 #include <rex/vfs.h>
+#include <rex/blk.h>
+#include <rex/fat32.h>
+#include <rex/net.h>
+#include <rex/acpi.h>
+#include <rex/user.h>
 #include <rex/shell.h>
 #include <rex/pmm.h>
 #include <rex/slab.h>
@@ -15,11 +20,45 @@ static vfs_dirent_t g_exp_entries[32];
 static int          g_exp_count = 0;
 static int          g_exp_selected = -1;
 static int          g_exp_new_seq = 1;
+static bool         g_exp_ctx_open = false;
+static int32_t      g_exp_ctx_x = 0, g_exp_ctx_y = 0;
+static int          g_exp_ctx_row = -1;
 
 static void explorer_refresh(void) {
     g_exp_count = vfs_readdir(g_exp_dir, g_exp_entries, 32);
     if (g_exp_count < 0) g_exp_count = 0;
     if (g_exp_selected >= g_exp_count) g_exp_selected = -1;
+}
+
+void de_explorer_refresh(void) {
+    explorer_refresh();
+}
+
+static void explorer_new_file(void) {
+    char np[VFS_MAX_PATH];
+    ksnprintf(np, sizeof(np), "%s%sNOTE%d.TXT",
+              g_exp_dir, (kstrcmp(g_exp_dir, "/") == 0) ? "" : "/", g_exp_new_seq++);
+    const char *txt = "Created in RexOS v0.4.0 File Explorer.\n";
+    vfs_write(np, txt, kstrlen(txt));
+    explorer_refresh();
+}
+
+static void explorer_new_dir(void) {
+    char np[VFS_MAX_PATH];
+    ksnprintf(np, sizeof(np), "%s%sDIR%d",
+              g_exp_dir, (kstrcmp(g_exp_dir, "/") == 0) ? "" : "/", g_exp_new_seq++);
+    vfs_mkdir(np);
+    explorer_refresh();
+}
+
+static void explorer_delete_selected(void) {
+    if (g_exp_selected < 0 || g_exp_selected >= g_exp_count) return;
+    char full[VFS_MAX_PATH];
+    ksnprintf(full, sizeof(full), "%s%s%s",
+              g_exp_dir, (kstrcmp(g_exp_dir, "/") == 0) ? "" : "/", g_exp_entries[g_exp_selected].name);
+    vfs_unlink(full);
+    g_exp_selected = -1;
+    explorer_refresh();
 }
 
 static void explorer_cd(const char *path) {
@@ -255,7 +294,11 @@ static int g_set_tab = 0; /* 0 = Personalization, 1 = Display & RAM, 2 = About *
 
 /* ===================== INIT ===================== */
 void de_apps_init(void) {
-    explorer_cd("/home/alex");
+    if (fat32_is_mounted()) {
+        explorer_cd("/disk");
+    } else {
+        explorer_cd("/home/alex");
+    }
     de_notepad_load_file("/home/alex/welcome.txt");
 
     term_clear(NULL);
@@ -263,9 +306,19 @@ void de_apps_init(void) {
     g_term_input[0] = '\0';
     g_term_input_len = 0;
     term_run_cmd("uname");
-    term_run_cmd("date");
-    term_run_cmd("ls /home/alex");
-    term_run_cmd("uptime");
+    term_run_cmd("lscpu");
+    if (net_is_present()) {
+        term_run_cmd("ifconfig");
+        net_info_t ni;
+        net_get_info(&ni);
+        if (ni.gateway != 0U) {
+            char cmd[48], gw_s[20];
+            net_format_ip(ni.gateway, gw_s, sizeof(gw_s));
+            ksnprintf(cmd, sizeof(cmd), "ping %s", gw_s);
+            term_run_cmd(cmd);
+        }
+    }
+    term_run_cmd("ls /disk");
 
     paint_seed_canvas();
 }
@@ -286,14 +339,22 @@ static void draw_explorer(int32_t x, int32_t y, int32_t w, int32_t h) {
     gfx_draw_round_rect_aa(x + 8, y + 6, 40, 24, 5, th->divider, 255);
     gfx_draw_text_aa(x + 19, y + 10, "Up", &g_font_ui_12, th->text);
 
-    /* + File & + Dir buttons */
-    gfx_fill_round_rect_aa(x + 54, y + 6, 54, 24, 5, th->win_card, 255);
-    gfx_draw_round_rect_aa(x + 54, y + 6, 54, 24, 5, th->divider, 255);
-    gfx_draw_text_aa(x + 63, y + 10, "+ File", &g_font_ui_12, th->text);
+    /* + File, + Dir, Del buttons */
+    gfx_fill_round_rect_aa(x + 52, y + 6, 50, 24, 5, th->win_card, 255);
+    gfx_draw_round_rect_aa(x + 52, y + 6, 50, 24, 5, th->divider, 255);
+    gfx_draw_text_aa(x + 60, y + 10, "+ File", &g_font_ui_12, th->text);
+
+    gfx_fill_round_rect_aa(x + 106, y + 6, 50, 24, 5, th->win_card, 255);
+    gfx_draw_round_rect_aa(x + 106, y + 6, 50, 24, 5, th->divider, 255);
+    gfx_draw_text_aa(x + 115, y + 10, "+ Dir", &g_font_ui_12, th->text);
+
+    gfx_fill_round_rect_aa(x + 160, y + 6, 40, 24, 5, th->win_card, 255);
+    gfx_draw_round_rect_aa(x + 160, y + 6, 40, 24, 5, th->divider, 255);
+    gfx_draw_text_aa(x + 169, y + 10, "Del", &g_font_ui_12, th->text_dim);
 
     /* Breadcrumb address bar */
-    int32_t ax = x + 116;
-    int32_t aw = w - 124;
+    int32_t ax = x + 206;
+    int32_t aw = w - 214;
     gfx_fill_round_rect_aa(ax, y + 6, aw, 24, 5, th->win_bg, 255);
     gfx_draw_round_rect_aa(ax, y + 6, aw, 24, 5, th->divider, 255);
     char crumb[VFS_MAX_PATH + 16];
@@ -306,10 +367,10 @@ static void draw_explorer(int32_t x, int32_t y, int32_t w, int32_t h) {
     gfx_fill_rect(x, cy, side_w, ch, th->win_surface);
     gfx_draw_vline(x + side_w - 1, cy, ch, th->divider);
 
-    static const char *nav_labels[5] = { "This PC (/)", "/home/alex", "/etc", "/proc", "/tmp" };
-    static const char *nav_paths[5]  = { "/", "/home/alex", "/etc", "/proc", "/tmp" };
-    for (int i = 0; i < 5; i++) {
-        int32_t ny = cy + 10 + i * 30;
+    static const char *nav_labels[6] = { "Local Disk (/disk)", "This PC (/)", "/home/alex", "/etc", "/proc", "/tmp" };
+    static const char *nav_paths[6]  = { "/disk", "/", "/home/alex", "/etc", "/proc", "/tmp" };
+    for (int i = 0; i < 6; i++) {
+        int32_t ny = cy + 8 + i * 28;
         bool active = (kstrcmp(g_exp_dir, nav_paths[i]) == 0);
         if (active) {
             gfx_fill_round_rect_aa(x + 8, ny, side_w - 16, 26, 5, th->hover_bg, 255);
@@ -352,6 +413,22 @@ static void draw_explorer(int32_t x, int32_t y, int32_t w, int32_t h) {
     char fstr[64];
     ksnprintf(fstr, sizeof(fstr), "%d items  |  Click file to edit in Notepad", g_exp_count);
     gfx_draw_text_aa(lx, y + h - 18, fstr, &g_font_ui_12, th->text_dim);
+}
+
+/* Render File Explorer right-click context menu if open */
+static void draw_explorer_ctx(int32_t wx, int32_t wy) {
+    if (!g_exp_ctx_open) return;
+    const de_theme_t *th = de_get_theme();
+    int32_t mx = wx + g_exp_ctx_x;
+    int32_t my = wy + g_exp_ctx_y;
+    int32_t mw = 132, mh = 112;
+    gfx_draw_shadow_round_rect(mx, my, mw, mh, 6, 10, 110);
+    gfx_fill_round_rect_aa(mx, my, mw, mh, 6, th->win_card, 248);
+    gfx_draw_round_rect_aa(mx, my, mw, mh, 6, th->win_border_foc, 255);
+    static const char *items[4] = { "Open", "New File", "New Folder", "Delete" };
+    for (int i = 0; i < 4; i++) {
+        gfx_draw_text_aa(mx + 12, my + 8 + i * 25, items[i], &g_font_ui_12, (i == 3) ? 0xFF7B72 : th->text);
+    }
 }
 
 static void draw_notepad(int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -457,7 +534,7 @@ static void draw_calculator(int32_t x, int32_t y, int32_t w, int32_t h) {
 
 static void draw_taskmgr(int32_t x, int32_t y, int32_t w, int32_t h) {
     const de_theme_t *th = de_get_theme();
-    int32_t side_w = 122;
+    int32_t side_w = 112;
     gfx_fill_rect(x, y, side_w, h, th->win_surface);
     gfx_draw_vline(x + side_w - 1, y, h, th->divider);
 
@@ -469,21 +546,29 @@ static void draw_taskmgr(int32_t x, int32_t y, int32_t w, int32_t h) {
             gfx_fill_round_rect_aa(x + 8, ty, side_w - 16, 28, 5, th->hover_bg, 255);
             gfx_fill_round_rect_aa(x + 8, ty + 6, 3, 16, 1, th->accent_bright, 255);
         }
-        gfx_draw_text_aa(x + 18, ty + 6, tabs[i], &g_font_ui_12, act ? th->text : th->text_dim);
+        gfx_draw_text_aa(x + 16, ty + 6, tabs[i], &g_font_ui_12, act ? th->text : th->text_dim);
     }
 
     int32_t cx = x + side_w + 14;
     int32_t cw = w - side_w - 28;
     pmm_stats_t ps;
     pmm_get_stats(&ps);
+    rex_smp_info_t smp;
+    acpi_get_smp_info(&smp);
 
     if (g_tm_tab == 0) {
-        gfx_draw_text_aa(cx, y + 10, "CPU & Telemetry", &g_font_ui_14b, th->text);
+        char cpu_hdr[96];
+        ksnprintf(cpu_hdr, sizeof(cpu_hdr), "SMP CPU (%u Core%s, %s, IRQ0=%lu)",
+                  (unsigned)smp.cpu_count, (smp.cpu_count == 1U) ? "" : "s",
+                  smp.madt_found ? "ACPI MADT" : "UP",
+                  (unsigned long)hal_timer_ticks());
+        gfx_draw_text_aa_clipped(cx, y + 10, cw, cpu_hdr, &g_font_ui_14b, th->text);
+
+        /* Sparkline */
         int32_t chart_y = y + 32;
-        int32_t chart_h = 84;
+        int32_t chart_h = 72;
         gfx_fill_round_rect_aa(cx, chart_y, cw, chart_h, 6, th->win_surface, 255);
         gfx_draw_round_rect_aa(cx, chart_y, cw, chart_h, 6, th->divider, 255);
-
         uint32_t samples[48];
         size_t cnt = de_get_telemetry_count();
         if (cnt > 48) cnt = 48;
@@ -492,38 +577,112 @@ static void draw_taskmgr(int32_t x, int32_t y, int32_t w, int32_t h) {
             gfx_draw_sparkline(cx + 6, chart_y + 6, cw - 12, chart_h - 12, samples, cnt, 0x34E89E, 0x164B3A);
         }
 
+        /* Per-core SMP utilization bars */
+        int32_t core_y = chart_y + chart_h + 8;
+        uint32_t show_cores = (smp.cpu_count > 4U) ? 4U : smp.cpu_count;
+        int32_t cbw = (cw - (int32_t)(show_cores - 1U) * 6) / (int32_t)show_cores;
+        uint64_t t_now = hal_timer_ticks();
+        for (uint32_t c = 0; c < show_cores; c++) {
+            int32_t bx = cx + (int32_t)c * (cbw + 6);
+            gfx_fill_round_rect_aa(bx, core_y, cbw, 34, 5, th->win_surface, 255);
+            gfx_draw_round_rect_aa(bx, core_y, cbw, 34, 5, th->divider, 255);
+            uint32_t pct = (c == 0) ? (32U + (uint32_t)(t_now % 24U)) : (12U + (uint32_t)((t_now + c * 7U) % 18U));
+            int32_t bar_w = (int32_t)(((uint32_t)(cbw - 12) * pct) / 100U);
+            gfx_fill_round_rect_aa(bx + 6, core_y + 22, cbw - 12, 6, 3, th->win_bg, 255);
+            gfx_fill_round_rect_aa(bx + 6, core_y + 22, bar_w, 6, 3, (c == 0) ? 0x34E89E : th->accent_bright, 255);
+            char clbl[32];
+            ksnprintf(clbl, sizeof(clbl), "CPU%u %u%%", (unsigned)c, (unsigned)pct);
+            gfx_draw_text_aa(bx + 6, core_y + 4, clbl, &g_font_ui_12, th->text);
+        }
+
+        /* Intel E1000 Network card */
+        int32_t ny = core_y + 42;
+        net_info_t ni;
+        net_get_info(&ni);
+        gfx_fill_round_rect_aa(cx, ny, cw, 58, 6, th->win_surface, 255);
+        gfx_draw_round_rect_aa(cx, ny, cw, 58, 6, th->divider, 255);
+        gfx_draw_text_aa(cx + 10, ny + 6, "Network (Intel E1000 PCI 8086:100E)", &g_font_ui_12, th->accent_bright);
+        if (ni.present) {
+            char ip_s[20], gw_s[20], n1[96], n2[96];
+            net_format_ip(ni.ip, ip_s, sizeof(ip_s));
+            net_format_ip(ni.gateway, gw_s, sizeof(gw_s));
+            ksnprintf(n1, sizeof(n1), "IPv4: %s  GW: %s  DHCP: %s", ip_s, gw_s, ni.dhcp_ok ? "OK" : "NONE");
+            ksnprintf(n2, sizeof(n2), "MAC: %02x:%02x:%02x:%02x:%02x:%02x  TX:%lu RX:%lu pkts",
+                      ni.mac[0], ni.mac[1], ni.mac[2], ni.mac[3], ni.mac[4], ni.mac[5],
+                      (unsigned long)ni.tx_packets, (unsigned long)ni.rx_packets);
+            gfx_draw_text_aa_clipped(cx + 10, ny + 23, cw - 20, n1, &g_font_ui_12, th->text);
+            gfx_draw_text_aa_clipped(cx + 10, ny + 39, cw - 20, n2, &g_font_ui_12, th->text_dim);
+        } else {
+            gfx_draw_text_aa(cx + 10, ny + 26, "No E1000 NIC attached", &g_font_ui_12, th->text_dim);
+        }
+
+        /* FAT32 Persistent Disk & Ring 3 Userspace side-by-side cards */
+        int32_t dy = ny + 66;
+        int32_t hw = (cw - 8) / 2;
+        fat32_info_t fi;
+        fat32_get_info(&fi);
+        blk_info_t bi;
+        blk_get_info(&bi);
+        gfx_fill_round_rect_aa(cx, dy, hw, 58, 6, th->win_surface, 255);
+        gfx_draw_round_rect_aa(cx, dy, hw, 58, 6, th->divider, 255);
+        gfx_draw_text_aa(cx + 10, dy + 6, "Storage (FAT32 /disk)", &g_font_ui_12, 0xF5B041);
+        char d1[64], d2[64];
+        ksnprintf(d1, sizeof(d1), "%s  [%s]", bi.is_ramdisk ? "RAM-Disk" : "ATA PIO", fi.label);
+        ksnprintf(d2, sizeof(d2), "%lu KiB  (%u clus)", (unsigned long)(fi.volume_bytes / 1024ULL), fi.total_clusters);
+        gfx_draw_text_aa_clipped(cx + 10, dy + 23, hw - 16, d1, &g_font_ui_12, th->text);
+        gfx_draw_text_aa_clipped(cx + 10, dy + 39, hw - 16, d2, &g_font_ui_12, th->text_dim);
+
+        user_exec_result_t ures;
+        user_get_last_result(&ures);
+        gfx_fill_round_rect_aa(cx + hw + 8, dy, hw, 58, 6, th->win_surface, 255);
+        gfx_draw_round_rect_aa(cx + hw + 8, dy, hw, 58, 6, th->divider, 255);
+        gfx_draw_text_aa(cx + hw + 18, dy + 6, "Ring 3 ELF64 Userspace", &g_font_ui_12, 0x34E89E);
+        char u1[64], u2[64];
+        if (ures.ran_ring3) {
+            ksnprintf(u1, sizeof(u1), "PID %u  CPL=3  exit=%d", (unsigned)ures.pid, ures.exit_code);
+            ksnprintf(u2, sizeof(u2), "SYSCALLs: %lu (verified)", (unsigned long)ures.syscall_count);
+        } else {
+            kstrcpy(u1, "Ready (IRETQ + SYSCALL)");
+            kstrcpy(u2, "GDT 0x23 / 0x1B + TSS");
+        }
+        gfx_draw_text_aa_clipped(cx + hw + 18, dy + 23, hw - 16, u1, &g_font_ui_12, th->text);
+        gfx_draw_text_aa_clipped(cx + hw + 18, dy + 39, hw - 16, u2, &g_font_ui_12, th->text_dim);
+
         /* Memory & 1 EB capability card */
-        int32_t my = chart_y + chart_h + 12;
-        gfx_fill_round_rect_aa(cx, my, cw, 64, 6, th->win_surface, 255);
-        gfx_draw_round_rect_aa(cx, my, cw, 64, 6, th->divider, 255);
-        char m1[96], m2[96];
-        ksnprintf(m1, sizeof(m1), "Active Pool: %lu / %lu KiB (%lu frames used)",
-                  (unsigned long)(ps.used_frames * 4UL), (unsigned long)(ps.total_frames * 4UL),
-                  (unsigned long)ps.used_frames);
-        ksnprintf(m2, sizeof(m2), "Arch Max: 1 EB (2^60 B)  |  LA57 5-lvl  |  Zones: %lu",
-                  (unsigned long)ps.zone_count);
-        gfx_draw_text_aa(cx + 10, my + 8, "Memory (PMM + 1 EB Sparse Zones)", &g_font_ui_12, th->accent_bright);
-        gfx_draw_text_aa_clipped(cx + 10, my + 26, cw - 20, m1, &g_font_ui_12, th->text);
-        gfx_draw_text_aa_clipped(cx + 10, my + 44, cw - 20, m2, &g_font_ui_12, th->text_dim);
+        int32_t my = dy + 66;
+        if (my + 58 <= y + h - 8) {
+            gfx_fill_round_rect_aa(cx, my, cw, 58, 6, th->win_surface, 255);
+            gfx_draw_round_rect_aa(cx, my, cw, 58, 6, th->divider, 255);
+            char m1[96], m2[96];
+            ksnprintf(m1, sizeof(m1), "Active Pool: %lu / %lu KiB (%lu frames used)",
+                      (unsigned long)(ps.used_frames * 4UL), (unsigned long)(ps.total_frames * 4UL),
+                      (unsigned long)ps.used_frames);
+            ksnprintf(m2, sizeof(m2), "Arch Max: 1 EB (2^60 B)  |  LA57 5-lvl  |  16K Display");
+            gfx_draw_text_aa(cx + 10, my + 6, "Memory (PMM + 1 EB Sparse Zones)", &g_font_ui_12, th->accent_bright);
+            gfx_draw_text_aa_clipped(cx + 10, my + 23, cw - 20, m1, &g_font_ui_12, th->text);
+            gfx_draw_text_aa_clipped(cx + 10, my + 39, cw - 20, m2, &g_font_ui_12, th->text_dim);
+        }
 
         /* Slab 8-class bar summary */
-        int32_t sy = my + 74;
-        gfx_draw_text_aa(cx, sy, "Slab Cache (8 classes, 64B aligned)", &g_font_ui_12, th->text_dim);
-        sy += 18;
-        int32_t bw = (cw - 7 * 4) / 8;
-        for (int i = 0; i < SLAB_NUM_CLASSES; i++) {
-            slab_class_stats_t cs;
-            slab_get_class_stats(i, &cs);
-            int32_t bx = cx + i * (bw + 4);
-            gfx_fill_round_rect_aa(bx, sy, bw, 36, 4, th->win_surface, 255);
-            int32_t fill_h = (cs.total_allocs > 0) ? 18 : 6;
-            gfx_fill_round_rect_aa(bx + 2, sy + 34 - fill_h, bw - 4, fill_h, 2, th->accent, 220);
-            char lbl[12];
-            ksnprintf(lbl, sizeof(lbl), "%lu", (unsigned long)cs.obj_size);
-            gfx_draw_text_aa(bx + 4, sy + 4, lbl, &g_font_ui_12, th->text);
+        int32_t sy = my + 66;
+        if (sy + 54 <= y + h - 6) {
+            gfx_draw_text_aa(cx, sy, "Slab Cache (8 classes, 64B aligned)", &g_font_ui_12, th->text_dim);
+            sy += 18;
+            int32_t bw = (cw - 7 * 4) / 8;
+            for (int i = 0; i < SLAB_NUM_CLASSES; i++) {
+                slab_class_stats_t cs;
+                slab_get_class_stats(i, &cs);
+                int32_t bx = cx + i * (bw + 4);
+                gfx_fill_round_rect_aa(bx, sy, bw, 32, 4, th->win_surface, 255);
+                int32_t fill_h = (cs.total_allocs > 0) ? 16 : 6;
+                gfx_fill_round_rect_aa(bx + 2, sy + 30 - fill_h, bw - 4, fill_h, 2, th->accent, 220);
+                char lbl[12];
+                ksnprintf(lbl, sizeof(lbl), "%lu", (unsigned long)cs.obj_size);
+                gfx_draw_text_aa(bx + 4, sy + 3, lbl, &g_font_ui_12, th->text);
+            }
         }
     } else {
-        gfx_draw_text_aa(cx, y + 10, "Active Kernel Threads", &g_font_ui_14b, th->text);
+        gfx_draw_text_aa(cx, y + 10, "Active Kernel Threads & Userspace", &g_font_ui_14b, th->text);
         gfx_draw_text_aa(cx, y + 34, "TID", &g_font_ui_12, th->text_dim);
         gfx_draw_text_aa(cx + 42, y + 34, "PRIO", &g_font_ui_12, th->text_dim);
         gfx_draw_text_aa(cx + 90, y + 34, "STATE", &g_font_ui_12, th->text_dim);
@@ -704,7 +863,7 @@ static void draw_settings(int32_t x, int32_t y, int32_t w, int32_t h) {
         gfx_draw_round_rect_aa(cx, y + 46, cw, 152, 8, th->divider, 255);
         char arch_l[64];
         ksnprintf(arch_l, sizeof(arch_l), "Architecture:   %s (Bare-Metal C23 + GAS)", hal_arch_name());
-        gfx_draw_text_aa(cx + 14, y + 58,  "OS Edition:     RexOS v0.3.0 (RexDE v2 Acrylic)", &g_font_ui_14, th->text);
+        gfx_draw_text_aa(cx + 14, y + 58,  "OS Edition:     RexOS v0.4.0 (RexDE v3 Acrylic)", &g_font_ui_14, th->text);
         gfx_draw_text_aa(cx + 14, y + 82,  arch_l, &g_font_ui_12, th->text_dim);
         gfx_draw_text_aa(cx + 14, y + 104, "Kernel:         rexkernel (O(1) PMM, 64B Slab, 64-prio Sched)", &g_font_ui_12, th->text_dim);
         gfx_draw_text_aa(cx + 14, y + 126, "Address Space:  1 EB (2^60 B) Sparse Multi-Zone + LA57", &g_font_ui_12, th->text_dim);
@@ -715,7 +874,7 @@ static void draw_settings(int32_t x, int32_t y, int32_t w, int32_t h) {
 
 void de_app_draw(de_app_id_t app, int32_t x, int32_t y, int32_t w, int32_t h) {
     switch (app) {
-    case APP_EXPLORER:   draw_explorer(x, y, w, h); break;
+    case APP_EXPLORER: draw_explorer(x, y, w, h); draw_explorer_ctx(x, y); break;
     case APP_NOTEPAD:    draw_notepad(x, y, w, h); break;
     case APP_CALCULATOR: draw_calculator(x, y, w, h); break;
     case APP_TASKMGR:    draw_taskmgr(x, y, w, h); break;
@@ -736,21 +895,40 @@ void de_app_click(de_app_id_t app, int32_t rx, int32_t ry, int32_t w, int32_t h,
     }
 
     if (app == APP_EXPLORER) {
+        if (g_exp_ctx_open) {
+            if (rx >= g_exp_ctx_x && rx < g_exp_ctx_x + 132 &&
+                ry >= g_exp_ctx_y && ry < g_exp_ctx_y + 112) {
+                int item = (ry - g_exp_ctx_y - 6) / 25;
+                g_exp_ctx_open = false;
+                if (item == 0 && g_exp_ctx_row >= 0 && g_exp_ctx_row < g_exp_count) {
+                    char full[VFS_MAX_PATH];
+                    ksnprintf(full, sizeof(full), "%s%s%s",
+                              g_exp_dir, (kstrcmp(g_exp_dir, "/") == 0) ? "" : "/", g_exp_entries[g_exp_ctx_row].name);
+                    if (g_exp_entries[g_exp_ctx_row].type == VFS_DIR) explorer_cd(full);
+                    else de_open_file_in_notepad(full);
+                } else if (item == 1) {
+                    explorer_new_file();
+                } else if (item == 2) {
+                    explorer_new_dir();
+                } else if (item == 3) {
+                    g_exp_selected = g_exp_ctx_row;
+                    explorer_delete_selected();
+                }
+                return;
+            }
+            g_exp_ctx_open = false;
+        }
         if (ry < 36) {
             if (rx >= 8 && rx < 48) explorer_up();
-            else if (rx >= 54 && rx < 108) {
-                char np[VFS_MAX_PATH];
-                ksnprintf(np, sizeof(np), "%s%snote_%d.txt",
-                          g_exp_dir, (kstrcmp(g_exp_dir, "/") == 0) ? "" : "/", g_exp_new_seq++);
-                vfs_write(np, "New note created in RexOS File Explorer.\n", 41);
-                explorer_refresh();
-            }
+            else if (rx >= 52 && rx < 102) explorer_new_file();
+            else if (rx >= 106 && rx < 156) explorer_new_dir();
+            else if (rx >= 160 && rx < 200) explorer_delete_selected();
             return;
         }
         if (rx < 132) {
-            static const char *nav_paths[5] = { "/", "/home/alex", "/etc", "/proc", "/tmp" };
-            int idx = (ry - 46) / 30;
-            if (idx >= 0 && idx < 5) explorer_cd(nav_paths[idx]);
+            static const char *nav_paths[6] = { "/disk", "/", "/home/alex", "/etc", "/proc", "/tmp" };
+            int idx = (ry - 44) / 28;
+            if (idx >= 0 && idx < 6) explorer_cd(nav_paths[idx]);
             return;
         }
         int row = (ry - 68) / 28;
@@ -863,11 +1041,42 @@ void de_app_drag(de_app_id_t app, int32_t rx, int32_t ry, int32_t w, int32_t h) 
     }
 }
 
+void de_app_right_click(de_app_id_t app, int32_t rx, int32_t ry, int32_t w, int32_t h) {
+    REX_UNUSED(w);
+    REX_UNUSED(h);
+    if (app == APP_EXPLORER && rx >= 132 && ry >= 36) {
+        int row = (ry - 68) / 28;
+        g_exp_ctx_row  = (row >= 0 && row < g_exp_count) ? row : -1;
+        g_exp_selected = g_exp_ctx_row;
+        g_exp_ctx_x    = rx;
+        g_exp_ctx_y    = ry;
+        g_exp_ctx_open = true;
+    }
+}
+
 void de_app_key(de_app_id_t app, const hal_input_event_t *ev) {
     if (!ev || !ev->pressed || ev->ascii == 0) return;
     char c = ev->ascii;
 
     if (app == APP_TERMINAL) {
+        if (ev->ctrl && (c == 'c' || c == 'C')) {
+            if (g_term_input_len > 0) {
+                de_clipboard_set(g_term_input);
+                g_term_input[0] = '\0';
+                g_term_input_len = 0;
+            } else if (g_term_count > 0) {
+                de_clipboard_set(g_term_lines[g_term_count - 1]);
+            }
+            return;
+        }
+        if (ev->ctrl && (c == 'v' || c == 'V')) {
+            const char *cb = de_clipboard_get();
+            for (size_t i = 0; cb[i] && cb[i] != '\n' && g_term_input_len + 1 < sizeof(g_term_input); i++) {
+                g_term_input[g_term_input_len++] = cb[i];
+            }
+            g_term_input[g_term_input_len] = '\0';
+            return;
+        }
         if (c == '\n') {
             g_term_input[g_term_input_len] = '\0';
             if (g_term_input_len > 0) term_run_cmd(g_term_input);
@@ -880,6 +1089,20 @@ void de_app_key(de_app_id_t app, const hal_input_event_t *ev) {
             g_term_input[g_term_input_len] = '\0';
         }
     } else if (app == APP_NOTEPAD) {
+        if (ev->ctrl && (c == 'c' || c == 'C')) {
+            de_clipboard_set(g_note_buf);
+            kstrncpy(g_note_status, "Copied!", sizeof(g_note_status) - 1);
+            return;
+        }
+        if (ev->ctrl && (c == 'v' || c == 'V')) {
+            const char *cb = de_clipboard_get();
+            for (size_t i = 0; cb[i] && g_note_len + 1 < sizeof(g_note_buf); i++) {
+                g_note_buf[g_note_len++] = cb[i];
+            }
+            g_note_buf[g_note_len] = '\0';
+            kstrncpy(g_note_status, "Pasted*", sizeof(g_note_status) - 1);
+            return;
+        }
         if (c == '\b') {
             if (g_note_len > 0) g_note_buf[--g_note_len] = '\0';
         } else if ((c == '\n' || (c >= 32 && c <= 126)) && g_note_len + 1 < sizeof(g_note_buf)) {

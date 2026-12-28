@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Boot RexOS GUI kernel in QEMU (-vga std, 1280x800x32bpp), capture the live
-desktop screenshot, then send a real PS/2 Tab key via QMP to open the
-frosted-glass Start Menu and capture a second live screenshot!
+Boot RexOS v0.4.0 GUI kernel in QEMU (-smp 4, FAT32 disk, Intel E1000 NIC,
+1280x800x32bpp Bochs VBE), capture the live desktop screenshot, then open
+Start Menu + type live search query "term" + open Quick Settings flyout via
+real PS/2 QMP key events and capture the second live UX screenshot!
 """
 import json
 import os
@@ -28,6 +29,11 @@ def qmp_cmd(f, cmd, args=None):
             return obj
 
 
+def send_qkey(f, qcode):
+    qmp_cmd(f, "send-key", {"keys": [{"type": "qcode", "data": qcode}]})
+    time.sleep(0.08)
+
+
 def capture_png(f, ppm_path, out_png):
     if os.path.exists(ppm_path):
         os.remove(ppm_path)
@@ -48,34 +54,41 @@ def capture_png(f, ppm_path, out_png):
 
 def main():
     if len(sys.argv) < 3:
-        print("usage: capture_screenshot.py <kernel.elf> <desktop.png> [startmenu.png]", file=sys.stderr)
+        print("usage: capture_screenshot.py <kernel.elf> <desktop.png> [ux.png] [disk.img]", file=sys.stderr)
         sys.exit(2)
 
     kernel_elf = sys.argv[1]
-    out_desk = sys.argv[2]
-    out_start = sys.argv[3] if len(sys.argv) >= 4 else None
+    out_desk   = sys.argv[2]
+    out_ux     = sys.argv[3] if len(sys.argv) >= 4 else None
+    disk_img   = sys.argv[4] if len(sys.argv) >= 5 else None
 
     with tempfile.TemporaryDirectory() as tmpdir:
         qmp_sock = os.path.join(tmpdir, "qmp.sock")
         ppm1 = os.path.join(tmpdir, "desk.ppm")
-        ppm2 = os.path.join(tmpdir, "start.ppm")
+        ppm2 = os.path.join(tmpdir, "ux.ppm")
 
         cmd = [
             "qemu-system-x86_64",
-            "-machine", "q35",
+            "-machine", "pc",
             "-cpu", "max",
+            "-smp", "4",
             "-m", "256M",
             "-vga", "std",
             "-display", "none",
             "-no-reboot",
             "-serial", "stdio",
+            "-netdev", "user,id=n0",
+            "-device", "e1000,netdev=n0",
             "-qmp", f"unix:{qmp_sock},server,nowait",
             "-kernel", kernel_elf,
         ]
+        if disk_img and os.path.exists(disk_img):
+            cmd.extend(["-drive", f"file={disk_img},format=raw,if=ide"])
+
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             ready = False
-            deadline = time.time() + 25.0
+            deadline = time.time() + 30.0
             serial_lines = []
             while time.time() < deadline:
                 line = proc.stdout.readline()
@@ -95,22 +108,25 @@ def main():
                     print("  ", l, file=sys.stderr)
                 sys.exit(1)
 
-            time.sleep(0.45)
+            time.sleep(0.55)
 
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(10.0)
             s.connect(qmp_sock)
             f = s.makefile("rwb", buffering=0)
-            _ = f.readline()  # greeting
+            _ = f.readline()
             qmp_cmd(f, "qmp_capabilities")
 
             capture_png(f, ppm1, out_desk)
 
-            if out_start:
-                # Send real PS/2 Tab key to open the frosted-glass Start Menu!
-                qmp_cmd(f, "send-key", {"keys": [{"type": "qcode", "data": "tab"}]})
-                time.sleep(0.6)
-                capture_png(f, ppm2, out_start)
+            if out_ux:
+                # Open Start Menu (F2), type live search query "term", and open Quick Settings (F3)
+                send_qkey(f, "f2")
+                for ch in ["t", "e", "r", "m"]:
+                    send_qkey(f, ch)
+                send_qkey(f, "f3")
+                time.sleep(0.55)
+                capture_png(f, ppm2, out_ux)
 
             s.close()
         finally:
