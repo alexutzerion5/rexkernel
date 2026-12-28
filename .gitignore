@@ -1,0 +1,4 @@
+build/
+*.o
+*.elf
+*.elf64

@@ -1,0 +1,121 @@
+#include <rex/hal.h>
+#include <rex/serial.h>
+#include <rex/types.h>
+
+/* QEMU virt PL011 UART base */
+#define PL011_BASE  0x09000000UL
+#define PL011_DR    (*(volatile uint32_t *)(PL011_BASE + 0x00))
+#define PL011_FR    (*(volatile uint32_t *)(PL011_BASE + 0x18))
+#define PL011_FR_TXFF (1U << 5)
+
+typedef struct aarch64_exc_frame {
+    uint64_t x[30];
+    uint64_t lr;
+    uint64_t elr;
+    uint64_t esr;
+    uint64_t far;
+} aarch64_exc_frame_t;
+
+void aarch64_exception_handler(aarch64_exc_frame_t *f) {
+    kprintf("\n[EXC aarch64] esr=0x%lx (EC=0x%lx) elr=0x%lx far=0x%lx lr=0x%lx\n",
+            (unsigned long)f->esr, (unsigned long)((f->esr >> 26) & 0x3F),
+            (unsigned long)f->elr, (unsigned long)f->far, (unsigned long)f->lr);
+    kprintf("  x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx\n",
+            (unsigned long)f->x[0], (unsigned long)f->x[1],
+            (unsigned long)f->x[2], (unsigned long)f->x[3]);
+    hal_exit(1);
+}
+
+const char *hal_arch_name(void) {
+    return "aarch64";
+}
+
+void hal_init(void) {
+    /* PL011 and VBAR_EL1 are ready from boot.S */
+}
+
+void hal_serial_putc(char c) {
+    if (c == '\n') {
+        while (PL011_FR & PL011_FR_TXFF) {}
+        PL011_DR = '\r';
+    }
+    while (PL011_FR & PL011_FR_TXFF) {}
+    PL011_DR = (uint32_t)(uint8_t)c;
+}
+
+void hal_serial_puts(const char *s) {
+    while (*s) {
+        hal_serial_putc(*s++);
+    }
+}
+
+uint64_t hal_read_cycles(void) {
+    uint64_t cnt;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(cnt) :: "memory");
+    return cnt;
+}
+
+uint64_t hal_counter_freq_hz(void) {
+    uint64_t freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+
+void hal_cpu_relax(void) {
+    __asm__ volatile("yield" ::: "memory");
+}
+
+void hal_irq_disable(void) {
+    __asm__ volatile("msr daifset, #2" ::: "memory");
+}
+
+void hal_irq_enable(void) {
+    __asm__ volatile("msr daifclr, #2" ::: "memory");
+}
+
+bool hal_irq_save(void) {
+    uint64_t daif;
+    __asm__ volatile("mrs %0, daif\nmsr daifset, #2" : "=r"(daif) :: "memory");
+    return (daif & (1ULL << 7)) == 0; /* true if IRQs were enabled */
+}
+
+void hal_irq_restore(bool state) {
+    if (state) {
+        hal_irq_enable();
+    }
+}
+
+void hal_context_init(hal_context_t *ctx, uintptr_t stack_top, void (*trampoline)(void)) {
+    kmemset(ctx, 0, sizeof(*ctx));
+    ctx->sp = (uint64_t)(stack_top & ~15UL);
+    ctx->lr = (uint64_t)(uintptr_t)trampoline;
+}
+
+uint64_t hal_syscall_invoke(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x8 __asm__("x8") = num;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+        : "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "memory"
+    );
+    return x0;
+}
+
+__attribute__((noreturn)) void hal_exit(int code) {
+    /* ARM64 Semihosting SYS_EXIT_EXTENDED (0x20): exits QEMU with exact exit code */
+    uint64_t params[2] = {
+        0x20026ULL, /* ADP_Stopped_ApplicationExit */
+        (uint64_t)(code == 0 ? 0 : 1),
+    };
+    register uint64_t x0 __asm__("x0") = 0x20ULL;
+    register uint64_t x1 __asm__("x1") = (uint64_t)(uintptr_t)params;
+    __asm__ volatile("hlt #0xf000" :: "r"(x0), "r"(x1) : "memory");
+    for (;;) {
+        __asm__ volatile("wfe");
+    }
+}
