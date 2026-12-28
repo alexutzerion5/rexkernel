@@ -5,6 +5,7 @@
 #include <rex/slab.h>
 #include <rex/sched.h>
 #include <rex/syscall.h>
+#include <rex/vfs.h>
 #include <rex/test.h>
 
 /* Linker-provided physical memory pool symbols */
@@ -36,6 +37,9 @@ void kmain(void) {
     syscall_init();
     sched_init();
     kprintf("[INIT] Scheduler: O(1) %d-level priority bitmap ready\n", SCHED_NUM_PRIORITIES);
+
+    vfs_init();
+    kprintf("[INIT] VFS/RamFS: mounted / (/etc, /proc, /home/alex, /tmp)\n");
 
     int rc = rex_run_selftests_and_benchmarks();
     if (rc == 0) {

@@ -168,3 +168,28 @@ void sched_reap_exited(void) {
         }
     }
 }
+
+size_t sched_active_count(void) {
+    size_t count = 0;
+    for (int i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (g_threads[i].state == THREAD_RUNNING || g_threads[i].state == THREAD_READY) {
+            count++;
+        }
+    }
+    return count;
+}
+
+size_t sched_list_threads(sched_thread_info_t *out, size_t max_out) {
+    if (!out || max_out == 0) return 0;
+    size_t n = 0;
+    for (int i = 0; i < SCHED_MAX_THREADS && n < max_out; i++) {
+        if (g_threads[i].state != THREAD_UNUSED) {
+            out[n].tid      = g_threads[i].tid;
+            out[n].priority = g_threads[i].priority;
+            out[n].state    = g_threads[i].state;
+            out[n].name     = g_threads[i].name ? g_threads[i].name : "?";
+            n++;
+        }
+    }
+    return n;
+}

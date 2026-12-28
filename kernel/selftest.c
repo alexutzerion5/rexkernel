@@ -8,6 +8,8 @@
 #include <rex/ringbuf.h>
 #include <rex/sched.h>
 #include <rex/syscall.h>
+#include <rex/vfs.h>
+#include <rex/shell.h>
 
 #define CHECK(cond, msg) do { \
     if (REX_UNLIKELY(!(cond))) { \
@@ -271,7 +273,91 @@ static int test_syscall(void) {
     return 0;
 }
 
+
+/* ---------------- 8. VFS & RamFS Self-Test ---------------- */
+static int test_vfs(void) {
+    vfs_stat_info_t st;
+    CHECK(vfs_stat("/etc/os-release", &st) && st.type == VFS_FILE, "/etc/os-release exists");
+    CHECK(vfs_stat("/proc/meminfo", &st) && st.type == VFS_PROC, "/proc/meminfo exists");
+    CHECK(vfs_stat("/home/alex/welcome.txt", &st) && st.type == VFS_FILE, "/home/alex/welcome.txt exists");
+
+    char buf[256];
+    ssize_t n = vfs_read("/proc/meminfo", buf, sizeof(buf) - 1, 0);
+    CHECK(n > 20, "/proc/meminfo dynamically generates data");
+    buf[n] = '\0';
+    CHECK(kstrncmp(buf, "PMM Total:", 10) == 0, "/proc/meminfo header valid");
+
+    CHECK(vfs_mkdir("/tmp/testdir") != NULL, "vfs_mkdir /tmp/testdir");
+    const char *msg = "RexOS RamFS payload 12345";
+    ssize_t w = vfs_write("/tmp/testdir/hello.txt", msg, kstrlen(msg));
+    CHECK(w == (ssize_t)kstrlen(msg), "vfs_write succeeds");
+
+    kmemset(buf, 0, sizeof(buf));
+    ssize_t r = vfs_read("/tmp/testdir/hello.txt", buf, sizeof(buf) - 1, 0);
+    CHECK(r == w && kstrcmp(buf, msg) == 0, "vfs_read matches written data");
+
+    vfs_dirent_t ents[8];
+    int dcnt = vfs_readdir("/tmp/testdir", ents, 8);
+    CHECK(dcnt == 1 && kstrcmp(ents[0].name, "hello.txt") == 0, "vfs_readdir lists created file");
+
+    CHECK(vfs_unlink("/tmp/testdir/hello.txt"), "vfs_unlink file");
+    CHECK(vfs_unlink("/tmp/testdir"), "vfs_unlink empty dir");
+    CHECK(!vfs_stat("/tmp/testdir/hello.txt", &st), "unlinked file no longer exists");
+
+    kprintf("  [PASS] VFS/RamFS: hierarchy, /proc dynamic files, mkdir/write/read/readdir/unlink verified\n");
+    return 0;
+}
+
+/* ---------------- 9. rexsh Shell Self-Test ---------------- */
+typedef struct test_sink {
+    char   buf[1024];
+    size_t len;
+    bool   cleared;
+} test_sink_t;
+
+static void test_sink_write(void *ctx, const char *s) {
+    test_sink_t *ts = (test_sink_t *)ctx;
+    while (*s && ts->len + 1 < sizeof(ts->buf)) {
+        ts->buf[ts->len++] = *s++;
+    }
+    ts->buf[ts->len] = '\0';
+}
+
+static void test_sink_clear(void *ctx) {
+    test_sink_t *ts = (test_sink_t *)ctx;
+    ts->len = 0;
+    ts->buf[0] = '\0';
+    ts->cleared = true;
+}
+
+static int test_shell(void) {
+    test_sink_t sink;
+    kmemset(&sink, 0, sizeof(sink));
+    rexsh_state_t sh;
+    rexsh_init(&sh, test_sink_write, test_sink_clear, &sink);
+
+    CHECK(rexsh_exec(&sh, "uname") == 0 && sink.len > 10, "rexsh uname succeeds");
+    CHECK(rexsh_exec(&sh, "ls /") == 0, "rexsh ls / succeeds");
+    CHECK(rexsh_exec(&sh, "write /tmp/sh_test.txt hello world") == 0, "rexsh write succeeds");
+
+    sink.len = 0;
+    sink.buf[0] = '\0';
+    CHECK(rexsh_exec(&sh, "cat /tmp/sh_test.txt") == 0, "rexsh cat succeeds");
+    CHECK(kstrncmp(sink.buf, "hello world", 11) == 0, "rexsh cat outputs written text");
+    CHECK(rexsh_exec(&sh, "rm /tmp/sh_test.txt") == 0, "rexsh rm succeeds");
+    CHECK(rexsh_exec(&sh, "ps") == 0, "rexsh ps succeeds");
+    CHECK(rexsh_exec(&sh, "mem") == 0, "rexsh mem succeeds");
+    CHECK(rexsh_exec(&sh, "uptime") == 0, "rexsh uptime succeeds");
+    CHECK(rexsh_exec(&sh, "clear") == 0 && sink.cleared, "rexsh clear invokes callback");
+
+    kprintf("  [PASS] rexsh: command parser, VFS ops, ps/mem/uptime/clear verified\n");
+    return 0;
+}
+
 /* ---------------- Microbenchmark Harness ---------------- */
+static rex_bench_result_t g_bench_results[REX_MAX_BENCH_RESULTS];
+static size_t             g_bench_count = 0;
+
 static volatile uint64_t g_ctx_bench_iters = 0;
 static volatile uint32_t g_ctx_bench_done  = 0;
 
@@ -286,12 +372,20 @@ static void ctx_bench_partner(void *arg) {
 static void print_bench(const char *name, uint64_t total_ticks, uint64_t ops) {
     uint64_t whole = total_ticks / ops;
     uint64_t frac  = ((total_ticks % ops) * 100ULL) / ops;
+    if (g_bench_count < REX_MAX_BENCH_RESULTS) {
+        g_bench_results[g_bench_count].name        = name;
+        g_bench_results[g_bench_count].total_ticks = total_ticks;
+        g_bench_results[g_bench_count].ops         = ops;
+        g_bench_results[g_bench_count].ticks_x100  = whole * 100ULL + frac;
+        g_bench_count++;
+    }
     kprintf("  [BENCH] %-34s %6lu.%02lu ticks/op  (%lu ops, %lu ticks)\n",
             name, (unsigned long)whole, (unsigned long)frac,
             (unsigned long)ops, (unsigned long)total_ticks);
 }
 
 static void run_benchmarks(void) {
+    g_bench_count = 0;
     kprintf("\n--- Microbenchmarks [%s] (counter freq=%lu Hz) ---\n",
             hal_arch_name(), (unsigned long)hal_counter_freq_hz());
 
@@ -386,6 +480,15 @@ static void run_benchmarks(void) {
     }
 }
 
+void rex_run_benchmarks_only(void) {
+    run_benchmarks();
+}
+
+size_t rex_get_bench_results(const rex_bench_result_t **out_arr) {
+    if (out_arr) *out_arr = g_bench_results;
+    return g_bench_count;
+}
+
 int rex_run_selftests_and_benchmarks(void) {
     kprintf("\n--- Self-Test Suite [%s] ---\n", hal_arch_name());
     if (test_pmm() != 0)         return 1;
@@ -395,6 +498,8 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_scheduler() != 0)   return 5;
     if (test_timer() != 0)       return 6;
     if (test_syscall() != 0)     return 7;
+    if (test_vfs() != 0)         return 8;
+    if (test_shell() != 0)       return 9;
 
     run_benchmarks();
     return 0;

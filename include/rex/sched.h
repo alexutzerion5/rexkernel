@@ -29,10 +29,19 @@ typedef struct REX_CACHE_ALIGNED rex_thread {
     struct rex_thread *prev;
 } rex_thread_t;
 
+typedef struct sched_thread_info {
+    uint32_t       tid;
+    uint8_t        priority;
+    thread_state_t state;
+    const char    *name;
+} sched_thread_info_t;
+
 void     sched_init(void);
 int      sched_spawn(thread_entry_t entry, void *arg, uint8_t priority, const char *name);
 void     sched_yield(void);
 __attribute__((noreturn)) void sched_exit(void);
 uint32_t sched_current_tid(void);
 size_t   sched_runnable_count(void);
+size_t   sched_active_count(void);
+size_t   sched_list_threads(sched_thread_info_t *out, size_t max_out);
 void     sched_reap_exited(void);

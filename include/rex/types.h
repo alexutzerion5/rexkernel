@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdarg.h>
 
+typedef intptr_t ssize_t;
+
 #define REX_CACHELINE_SIZE 64
 #define REX_CACHE_ALIGNED  __attribute__((aligned(REX_CACHELINE_SIZE)))
 #define REX_PAGE_SIZE      4096UL
@@ -35,7 +37,12 @@ static inline void rex_compiler_barrier(void) {
     __asm__ volatile("" ::: "memory");
 }
 
-void *kmemset(void *dst, int c, size_t n);
-void *kmemcpy(void *dst, const void *src, size_t n);
-int   kmemcmp(const void *a, const void *b, size_t n);
+void  *kmemset(void *dst, int c, size_t n);
+void  *kmemcpy(void *dst, const void *src, size_t n);
+int    kmemcmp(const void *a, const void *b, size_t n);
 size_t kstrlen(const char *s);
+int    kstrcmp(const char *a, const char *b);
+int    kstrncmp(const char *a, const char *b, size_t n);
+char  *kstrcpy(char *dst, const char *src);
+char  *kstrncpy(char *dst, const char *src, size_t n);
+const char *kstrchr(const char *s, int c);

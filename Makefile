@@ -10,7 +10,7 @@ X86_CFLAGS  := $(COMMON_CFLAGS) --target=x86_64-unknown-none-elf -mno-red-zone -
 X86_ASFLAGS := $(X86_CFLAGS)
 
 # aarch64 flags: strict alignment safe, general regs / standard EL1
-ARM_CFLAGS  := $(COMMON_CFLAGS) --target=aarch64-unknown-none-elf -mgeneral-regs-only
+ARM_CFLAGS  := $(COMMON_CFLAGS) --target=aarch64-unknown-none-elf -mgeneral-regs-only -mstrict-align
 ARM_ASFLAGS := $(ARM_CFLAGS)
 
 KERNEL_SRCS := \
@@ -22,6 +22,8 @@ KERNEL_SRCS := \
 	kernel/ringbuf.c \
 	kernel/sched.c \
 	kernel/syscall.c \
+	kernel/vfs.c \
+	kernel/shell.c \
 	kernel/selftest.c
 
 X86_ASM_SRCS := arch/x86_64/boot.S arch/x86_64/entry.S

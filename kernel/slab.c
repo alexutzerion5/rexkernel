@@ -145,3 +145,18 @@ void slab_get_stats(slab_stats_t *out) {
         rex_spin_unlock(&g_caches[i].lock);
     }
 }
+
+bool slab_get_class_stats(int cls, slab_class_stats_t *out) {
+    if (cls < 0 || cls >= SLAB_NUM_CLASSES || !out) {
+        return false;
+    }
+    slab_cache_t *c = &g_caches[cls];
+    rex_spin_lock(&c->lock);
+    out->obj_size        = c->obj_size;
+    out->active_objects  = c->active_objs;
+    out->total_allocs    = c->total_allocs;
+    out->total_frees     = c->total_frees;
+    out->pages_allocated = c->pages;
+    rex_spin_unlock(&c->lock);
+    return true;
+}
