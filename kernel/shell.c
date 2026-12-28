@@ -235,6 +235,18 @@ int rexsh_exec(rexsh_state_t *sh, const char *cmdline) {
         return 0;
     }
 
+    if (kstrcmp(cmd, "date") == 0) {
+        hal_rtc_time_t rt;
+        if (hal_rtc_read(&rt)) {
+            sh_printf(sh, "%04u-%02u-%02u %02u:%02u:%02u UTC\n",
+                (unsigned)rt.year, (unsigned)rt.month, (unsigned)rt.day,
+                (unsigned)rt.hour, (unsigned)rt.minute, (unsigned)rt.second);
+        } else {
+            sh_puts(sh, "date: RTC unavailable\n");
+        }
+        return 0;
+    }
+
     if (kstrcmp(cmd, "uptime") == 0) {
         char data[256];
         ssize_t n = vfs_read("/proc/uptime", data, sizeof(data) - 1, 0);

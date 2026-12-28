@@ -30,7 +30,7 @@ void kmain(void) {
     hal_init();
 
     kprintf("\n========================================================\n");
-    kprintf("  REXOS v0.2.0 / REXKERNEL  [%s]  Bare-Metal OS + RexDE\n", hal_arch_name());
+    kprintf("  REXOS v0.3.0 / REXKERNEL  [%s]  Bare-Metal OS + RexDE\n", hal_arch_name());
     kprintf("========================================================\n");
 
     uintptr_t pool_start = (uintptr_t)_pmm_pool_start;
@@ -59,7 +59,7 @@ void kmain(void) {
     /* Populate live hardware-counter benchmark table before launching desktop */
     rex_run_benchmarks_only();
 
-    gfx_init(1024, 768);
+    gfx_init(1280, 800);
     kprintf("[INIT] Framebuffer: %ux%ux32bpp (hardware=%s)\n",
             gfx_width(), gfx_height(), gfx_is_hardware() ? "Bochs-VBE" : "offscreen");
 

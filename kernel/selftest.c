@@ -12,6 +12,7 @@
 #include <rex/shell.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
+#include <rex/elf.h>
 
 #define CHECK(cond, msg) do { \
     if (REX_UNLIKELY(!(cond))) { \
@@ -543,6 +544,135 @@ size_t rex_get_bench_results(const rex_bench_result_t **out_arr) {
     return g_bench_count;
 }
 
+
+/* 12. Real-Time Clock & Hardware Uptime test */
+static int test_rtc(void) {
+    hal_rtc_time_t rt;
+    CHECK(hal_rtc_read(&rt), "hal_rtc_read succeeded");
+    CHECK(rt.year >= 2020 && rt.year <= 2100, "RTC year valid");
+    CHECK(rt.month >= 1 && rt.month <= 12, "RTC month valid");
+    CHECK(rt.day >= 1 && rt.day <= 31, "RTC day valid");
+    CHECK(rt.hour < 24 && rt.minute < 60 && rt.second < 60, "RTC time valid");
+    uint64_t up0 = hal_uptime_ms();
+    for (volatile int i = 0; i < 5000; i++) hal_cpu_relax();
+    uint64_t up1 = hal_uptime_ms();
+    CHECK(up1 >= up0, "hal_uptime_ms monotonic");
+    kprintf("[PASS] RTC & Uptime (%04u-%02u-%02u %02u:%02u:%02u UTC, uptime=%lums)\n",
+            (unsigned)rt.year, (unsigned)rt.month, (unsigned)rt.day,
+            (unsigned)rt.hour, (unsigned)rt.minute, (unsigned)rt.second,
+            (unsigned long)up1);
+    return 0;
+}
+
+/* 13. ELF64 Binary Validator, Loader & Execution test */
+static int test_elf(void) {
+    pmm_stats_t before, after;
+    pmm_get_stats(&before);
+
+    size_t sz = 0;
+    const void *img = elf_get_builtin_sample(&sz);
+    CHECK(img != NULL && sz >= sizeof(elf64_ehdr_t), "builtin ELF64 sample exists");
+
+    elf_info_t info;
+    CHECK(elf_validate(img, sz, &info), "elf_validate accepts valid ELF64");
+    CHECK(info.load_segments == 1 && info.total_memsz == 64, "ELF64 PT_LOAD metadata exact");
+
+    /* Reject corrupted magic */
+    uint8_t bad[64];
+    kmemset(bad, 0, sizeof(bad));
+    CHECK(!elf_validate(bad, sizeof(bad), NULL), "elf_validate rejects invalid magic");
+
+    elf_loaded_t loaded;
+    CHECK(elf_load(img, sz, &loaded), "elf_load maps PT_LOAD into PMM frames");
+    CHECK(loaded.entry_addr != 0 && loaded.frame_count == 1, "ELF64 entry point mapped");
+
+    typedef uint32_t (*elf_entry_fn)(void);
+    elf_entry_fn fn = (elf_entry_fn)(uintptr_t)loaded.entry_addr;
+    uint32_t ret = fn();
+    CHECK(ret == 0x52455833U, "loaded ELF64 entry executed & returned 0x52455833");
+
+    elf_unload(&loaded);
+    pmm_get_stats(&after);
+    CHECK(after.free_frames == before.free_frames, "elf_unload zero PMM frame leaks");
+
+    kprintf("[PASS] ELF64 Loader (validated, loaded, executed -> 0x%x, zero leaks)\n", (unsigned)ret);
+    return 0;
+}
+
+/* 14. 1 EB (2^60 B) Sparse Multi-Zone PMM & LA57 VMM test */
+static int test_1eb_ram(void) {
+    CHECK(pmm_total_addressable_bytes() == (1ULL << 60), "PMM addressable max == 1 EB (2^60 B)");
+
+    vmm_caps_t caps;
+    vmm_get_caps(&caps);
+    CHECK(caps.phys_bits == 60 && caps.paging_levels == 5 && caps.max_ram_bytes == (1ULL << 60),
+          "VMM 60-bit / LA57 5-level caps");
+    CHECK(caps.supports_2m_huge && caps.supports_1g_huge, "VMM 2MiB & 1GiB huge-page caps");
+
+    uint16_t idx[5];
+    uint64_t high_va = 0x00FF804020105000ULL;
+    CHECK(vmm_va_indices_5lvl(high_va, idx), "5-level VA index decomposition");
+    CHECK(idx[0] == ((high_va >> 48) & 0x1FFULL) && idx[4] == ((high_va >> 12) & 0x1FFULL),
+          "5-level PML5..PT indices exact");
+
+    /* Register a sparse 256 PiB zone using 1 GiB huge pages near the top of the 1 EB space */
+    uint64_t z_base = 0x0C00000000000000ULL; /* 768 PiB */
+    uint64_t z_len  = 0x0400000000000000ULL; /* 256 PiB -> ends exactly at 1 EB (0x1000000000000000) */
+    int zid = pmm_register_zone(z_base, z_len, PMM_PAGE_1G, PMM_ZONE_HUGE_1G | PMM_ZONE_SPARSE);
+    CHECK(zid >= 0, "register 256 PiB sparse zone up to 1 EB boundary");
+
+    /* Reject overflow past 1 EB */
+    CHECK(pmm_register_zone(0x0FF0000000000000ULL, 0x0200000000000000ULL, PMM_PAGE_1G, PMM_ZONE_SPARSE) < 0,
+          "reject zone exceeding 1 EB");
+
+    /* O(1) lookup at high 60-bit address */
+    const pmm_zone_t *found = pmm_find_zone(0x0FFFFFFFFFFFF000ULL);
+    CHECK(found != NULL && found->base_phys == z_base && found->page_size == PMM_PAGE_1G,
+          "O(1) sparse zone lookup at 1 EB - 4K");
+
+    /* Allocate & free 1 GiB huge pages in the high zone */
+    uint64_t hp0 = 0, hp1 = 0;
+    CHECK(pmm_alloc_huge(zid, &hp0) && hp0 == z_base, "alloc 1st 1GiB huge page at 768 PiB");
+    CHECK(pmm_alloc_huge(zid, &hp1) && hp1 == z_base + PMM_PAGE_1G, "alloc 2nd 1GiB huge page");
+    CHECK((hp0 & (PMM_PAGE_1G - 1ULL)) == 0 && (hp1 & (PMM_PAGE_1G - 1ULL)) == 0, "1GiB alignment");
+    CHECK(pmm_free_huge(zid, hp1) && pmm_free_huge(zid, hp0), "free 1GiB huge pages");
+
+    kprintf("[PASS] 1 EB RAM Architecture (60-bit sparse zones, LA57 5-lvl, 1GiB huge pages @ 768PiB..1EB)\n");
+    return 0;
+}
+
+/* 15. 16K Display (15360x8640) 64-bit Stride & DPI Scaling test */
+static int test_16k_display(void) {
+    uint64_t pitch = 0, bytes = 0;
+    uint32_t scale = 0;
+    CHECK(gfx_validate_geometry(15360U, 8640U, &pitch, &bytes, &scale), "16K geometry valid");
+    CHECK(pitch == 61440ULL, "16K pitch == 61,440 bytes");
+    CHECK(bytes == 530841600ULL, "16K frame size == 530,841,600 bytes (no 32-bit overflow)");
+    CHECK(scale == 800U, "16K recommended DPI scale == 8x (800%)");
+
+    uint64_t last_off = hal_fb_pixel_offset(15359U, 8639U, pitch);
+    CHECK(last_off == bytes - 4ULL, "64-bit pixel offset at (15359, 8639) exact");
+
+    /* Verify DPI layout scaling at 8x */
+    uint32_t prev_scale = gfx_scale();
+    gfx_set_scale(800U);
+    CHECK(gfx_dp(48) == 384 && gfx_dp(14) == 112, "DPI scaling 8x taskbar=384px, font=112px");
+    gfx_set_scale(prev_scale);
+
+    /* Verify display profiles table */
+    const hal_display_profile_t *profs = NULL;
+    size_t nprofs = gfx_get_display_profiles(&profs);
+    CHECK(nprofs >= 5 && profs[nprofs - 1].width == 15360U && profs[nprofs - 1].height == 8640U,
+          "display profiles include 16K UHD");
+
+    /* Reject out-of-bounds resolution */
+    CHECK(!gfx_validate_geometry(0, 800, NULL, NULL, NULL), "reject 0 width");
+    CHECK(!gfx_validate_geometry(20000U, 10000U, NULL, NULL, NULL), "reject >16K");
+
+    kprintf("[PASS] 16K Display & DPI Scaling (15360x8640, 530,841,600 B/frame, 8x DPI, 64-bit stride)\n");
+    return 0;
+}
+
 int rex_run_selftests_and_benchmarks(void) {
     kprintf("\n--- Self-Test Suite [%s] ---\n", hal_arch_name());
     if (test_pmm() != 0)         return 1;
@@ -556,6 +686,10 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_shell() != 0)       return 9;
     if (test_gfx() != 0)         return 10;
     if (test_de() != 0)          return 11;
+    if (test_rtc() != 0)         return 12;
+    if (test_elf() != 0)         return 13;
+    if (test_1eb_ram() != 0)     return 14;
+    if (test_16k_display() != 0) return 15;
 
     run_benchmarks();
     return 0;

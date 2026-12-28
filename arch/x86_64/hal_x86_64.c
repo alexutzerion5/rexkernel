@@ -4,6 +4,8 @@
 
 #define COM1_PORT      0x3F8
 #define DEBUG_EXIT_IO  0xF4
+#define CMOS_ADDR_PORT 0x70
+#define CMOS_DATA_PORT 0x71
 
 #define MSR_EFER       0xC0000080U
 #define MSR_STAR       0xC0000081U
@@ -31,6 +33,8 @@ static inline uint64_t rdmsr(uint32_t msr) {
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
     return ((uint64_t)hi << 32) | lo;
 }
+
+static uint64_t g_boot_cycles = 0;
 
 /* ---------------- IDT ---------------- */
 typedef struct __attribute__((packed)) idt_entry {
@@ -87,19 +91,19 @@ void x86_64_exception_handler(x86_exc_frame_t *f) {
 }
 
 static void serial_init(void) {
-    outb(COM1_PORT + 1, 0x00); /* disable interrupts */
-    outb(COM1_PORT + 3, 0x80); /* enable DLAB */
-    outb(COM1_PORT + 0, 0x01); /* 115200 baud */
     outb(COM1_PORT + 1, 0x00);
-    outb(COM1_PORT + 3, 0x03); /* 8N1 */
-    outb(COM1_PORT + 2, 0xC7); /* enable FIFO */
-    outb(COM1_PORT + 4, 0x0B); /* IRQs enabled, RTS/DSR set */
+    outb(COM1_PORT + 3, 0x80);
+    outb(COM1_PORT + 0, 0x01);
+    outb(COM1_PORT + 1, 0x00);
+    outb(COM1_PORT + 3, 0x03);
+    outb(COM1_PORT + 2, 0xC7);
+    outb(COM1_PORT + 4, 0x0B);
 }
 
 static void idt_init(void) {
     kmemset(g_idt, 0, sizeof(g_idt));
     for (int i = 0; i < 32; i++) {
-        idt_set_gate(i, isr_stub_table[i], 0x8E); /* 64-bit interrupt gate */
+        idt_set_gate(i, isr_stub_table[i], 0x8E);
     }
     idt_ptr_t ptr = {
         .limit = (uint16_t)(sizeof(g_idt) - 1),
@@ -110,12 +114,11 @@ static void idt_init(void) {
 
 static void syscall_msr_init(void) {
     uint64_t efer = rdmsr(MSR_EFER);
-    wrmsr(MSR_EFER, efer | 1ULL); /* IA32_EFER.SCE = 1 */
-    /* STAR[47:32] = kernel CS (0x08), STAR[63:48] = user CS base (0x10) */
+    wrmsr(MSR_EFER, efer | 1ULL);
     uint64_t star = (0x0008ULL << 32) | (0x0010ULL << 48);
     wrmsr(MSR_STAR, star);
     wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)x86_64_syscall_entry);
-    wrmsr(MSR_FMASK, 0x200ULL); /* mask IF on syscall entry */
+    wrmsr(MSR_FMASK, 0x200ULL);
 }
 
 const char *hal_arch_name(void) {
@@ -126,6 +129,7 @@ void hal_init(void) {
     serial_init();
     idt_init();
     syscall_msr_init();
+    g_boot_cycles = hal_read_cycles();
 }
 
 void hal_serial_putc(char c) {
@@ -150,8 +154,62 @@ uint64_t hal_read_cycles(void) {
 }
 
 uint64_t hal_counter_freq_hz(void) {
-    /* Nominal TSC frequency reporting (QEMU TCG/KVM RDTSC ticks) */
     return 1000000000ULL;
+}
+
+uint64_t hal_uptime_ms(void) {
+    uint64_t freq = hal_counter_freq_hz();
+    if (freq == 0) return 0;
+    uint64_t now = hal_read_cycles();
+    uint64_t delta = (now >= g_boot_cycles) ? (now - g_boot_cycles) : 0;
+    return (delta / freq) * 1000ULL + ((delta % freq) * 1000ULL) / freq;
+}
+
+/* ---------------- CMOS RTC (0x70 / 0x71) ---------------- */
+static uint8_t cmos_read(uint8_t reg) {
+    outb(CMOS_ADDR_PORT, reg);
+    return inb(CMOS_DATA_PORT);
+}
+
+static uint8_t bcd_to_bin(uint8_t v) {
+    return (uint8_t)((v & 0x0FU) + ((v >> 4) * 10U));
+}
+
+bool hal_rtc_read(hal_rtc_time_t *out) {
+    if (!out) return false;
+    for (int i = 0; i < 10000; i++) {
+        if ((cmos_read(0x0A) & 0x80U) == 0) break;
+    }
+    uint8_t sec   = cmos_read(0x00);
+    uint8_t min   = cmos_read(0x02);
+    uint8_t hour  = cmos_read(0x04);
+    uint8_t day   = cmos_read(0x07);
+    uint8_t month = cmos_read(0x08);
+    uint8_t year  = cmos_read(0x09);
+    uint8_t reg_b = cmos_read(0x0B);
+
+    bool is_pm = (hour & 0x80U) != 0;
+    if ((reg_b & 0x04U) == 0) {
+        sec   = bcd_to_bin(sec);
+        min   = bcd_to_bin(min);
+        hour  = bcd_to_bin(hour & 0x7FU);
+        day   = bcd_to_bin(day);
+        month = bcd_to_bin(month);
+        year  = bcd_to_bin(year);
+    } else {
+        hour &= 0x7FU;
+    }
+    if ((reg_b & 0x02U) == 0 && is_pm) {
+        hour = (uint8_t)((hour + 12U) % 24U);
+    }
+
+    out->year   = (uint16_t)(2000U + year);
+    out->month  = (month >= 1 && month <= 12) ? month : 1;
+    out->day    = (day >= 1 && day <= 31) ? day : 1;
+    out->hour   = (hour < 24) ? hour : 0;
+    out->minute = (min < 60) ? min : 0;
+    out->second = (sec < 60) ? sec : 0;
+    return true;
 }
 
 void hal_cpu_relax(void) {
@@ -180,7 +238,6 @@ void hal_irq_restore(bool state) {
 
 void hal_context_init(hal_context_t *ctx, uintptr_t stack_top, void (*trampoline)(void)) {
     kmemset(ctx, 0, sizeof(*ctx));
-    /* System V AMD64 ABI expects RSP % 16 == 8 on function entry (as if CALL pushed RIP) */
     ctx->rsp = (uint64_t)((stack_top & ~15UL) - 8UL);
     ctx->rip = (uint64_t)(uintptr_t)trampoline;
 }
@@ -198,7 +255,6 @@ uint64_t hal_syscall_invoke(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
 }
 
 __attribute__((noreturn)) void hal_exit(int code) {
-    /* QEMU isa-debug-exit exits with ((val << 1) | 1): code 0 -> exit 1 (PASS) */
     outb(DEBUG_EXIT_IO, (uint8_t)(code == 0 ? 0 : 1));
     for (;;) {
         __asm__ volatile("cli; hlt");
@@ -278,7 +334,6 @@ static uintptr_t find_bochs_vga_lfb(void) {
         uint16_t vendor = (uint16_t)(id & 0xFFFFU);
         uint16_t device = (uint16_t)(id >> 16);
         if ((vendor == 0x1234 && device == 0x1111) || (vendor == 0x80EE && device == 0xBEEF)) {
-            /* Enable Memory Space + Bus Master */
             uint32_t cmd = pci_read32(0, slot, 0, 0x04);
             pci_write32(0, slot, 0, 0x04, cmd | 0x06U);
             uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
@@ -310,19 +365,19 @@ bool hal_fb_init(uint32_t width, uint32_t height, hal_fb_info_t *out) {
         vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
 
         g_fb_info.addr        = (uint32_t *)lfb;
-        g_fb_info.width       = width;
-        g_fb_info.height      = height;
-        g_fb_info.pitch       = width * 4U;
-        g_fb_info.bpp         = 32;
         g_fb_info.is_hardware = true;
     } else {
         g_fb_info.addr        = g_fb_fallback;
-        g_fb_info.width       = width;
-        g_fb_info.height      = height;
-        g_fb_info.pitch       = width * 4U;
-        g_fb_info.bpp         = 32;
         g_fb_info.is_hardware = false;
     }
+
+    g_fb_info.width         = width;
+    g_fb_info.height        = height;
+    g_fb_info.pitch         = width * 4U;
+    g_fb_info.pitch_bytes   = (uint64_t)width * 4ULL;
+    g_fb_info.fb_size_bytes = g_fb_info.pitch_bytes * (uint64_t)height;
+    g_fb_info.scale_x100    = hal_fb_recommended_scale(width, height);
+    g_fb_info.bpp           = 32;
 
     if (out) *out = g_fb_info;
     return true;
@@ -346,6 +401,7 @@ void hal_fb_present(const uint32_t *backbuffer, uint32_t width, uint32_t height)
 #define PS2_CMD    0x64
 
 static bool    g_shift_down = false;
+static bool    g_ext_prefix = false;
 static uint8_t g_mouse_cycle = 0;
 static uint8_t g_mouse_pkt[3];
 
@@ -369,18 +425,17 @@ static void ps2_mouse_write(uint8_t val) {
 }
 
 void hal_input_init(void) {
-    /* Flush any pending PS/2 bytes */
     for (int i = 0; i < 32 && (inb(PS2_STATUS) & 0x01); i++) {
         (void)inb(PS2_DATA);
     }
-    /* Enable auxiliary mouse device */
     ps2_wait_write();
     outb(PS2_CMD, 0xA8);
-    ps2_mouse_write(0xF6); /* set defaults */
+    ps2_mouse_write(0xF6);
     ps2_wait_read(); (void)inb(PS2_DATA);
-    ps2_mouse_write(0xF4); /* enable data reporting */
+    ps2_mouse_write(0xF4);
     ps2_wait_read(); (void)inb(PS2_DATA);
     g_mouse_cycle = 0;
+    g_ext_prefix  = false;
 }
 
 static char scancode_to_ascii(uint8_t sc, bool shift) {
@@ -410,9 +465,8 @@ bool hal_input_poll(hal_input_event_t *out) {
     kmemset(out, 0, sizeof(*out));
 
     if (st & 0x20) {
-        /* Auxiliary PS/2 mouse byte */
         if (g_mouse_cycle == 0 && (data & 0x08) == 0) {
-            return false; /* resync */
+            return false;
         }
         g_mouse_pkt[g_mouse_cycle++] = data;
         if (g_mouse_cycle == 3) {
@@ -426,15 +480,23 @@ bool hal_input_poll(hal_input_event_t *out) {
         return false;
     }
 
-    /* Keyboard scancode */
-    if (data == 0x2A || data == 0x36) { g_shift_down = true;  return false; }
-    if (data == 0xAA || data == 0xB6) { g_shift_down = false; return false; }
+    if (data == 0xE0) {
+        g_ext_prefix = true;
+        return false;
+    }
+
+    bool ext = g_ext_prefix;
+    g_ext_prefix = false;
+
+    if (!ext && (data == 0x2A || data == 0x36)) { g_shift_down = true;  return false; }
+    if (!ext && (data == 0xAA || data == 0xB6)) { g_shift_down = false; return false; }
 
     bool released = (data & 0x80) != 0;
     uint8_t sc    = data & 0x7F;
     out->type     = HAL_INPUT_KEY;
     out->scancode = sc;
     out->pressed  = !released;
-    out->ascii    = released ? 0 : scancode_to_ascii(sc, g_shift_down);
+    out->extended = ext;
+    out->ascii    = (released || ext) ? 0 : scancode_to_ascii(sc, g_shift_down);
     return true;
 }

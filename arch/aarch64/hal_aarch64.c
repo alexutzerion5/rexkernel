@@ -8,6 +8,10 @@
 #define PL011_FR    (*(volatile uint32_t *)(PL011_BASE + 0x18))
 #define PL011_FR_TXFF (1U << 5)
 
+/* QEMU virt PL031 RTC base */
+#define PL031_BASE  0x09010000UL
+#define PL031_DR    (*(volatile uint32_t *)(PL031_BASE + 0x00))
+
 typedef struct aarch64_exc_frame {
     uint64_t x[30];
     uint64_t lr;
@@ -15,6 +19,8 @@ typedef struct aarch64_exc_frame {
     uint64_t esr;
     uint64_t far;
 } aarch64_exc_frame_t;
+
+static uint64_t g_boot_cycles = 0;
 
 void aarch64_exception_handler(aarch64_exc_frame_t *f) {
     kprintf("\n[EXC aarch64] esr=0x%lx (EC=0x%lx) elr=0x%lx far=0x%lx lr=0x%lx\n",
@@ -31,7 +37,7 @@ const char *hal_arch_name(void) {
 }
 
 void hal_init(void) {
-    /* PL011 and VBAR_EL1 are ready from boot.S */
+    g_boot_cycles = hal_read_cycles();
 }
 
 void hal_serial_putc(char c) {
@@ -61,6 +67,49 @@ uint64_t hal_counter_freq_hz(void) {
     return freq;
 }
 
+uint64_t hal_uptime_ms(void) {
+    uint64_t freq = hal_counter_freq_hz();
+    if (freq == 0) return 0;
+    uint64_t now = hal_read_cycles();
+    uint64_t delta = (now >= g_boot_cycles) ? (now - g_boot_cycles) : 0;
+    return (delta / freq) * 1000ULL + ((delta % freq) * 1000ULL) / freq;
+}
+
+static bool is_leap_year(uint32_t y) {
+    return ((y % 4U == 0) && (y % 100U != 0)) || (y % 400U == 0);
+}
+
+bool hal_rtc_read(hal_rtc_time_t *out) {
+    if (!out) return false;
+    uint64_t sec = (uint64_t)PL031_DR;
+    out->second = (uint8_t)(sec % 60ULL);
+    sec /= 60ULL;
+    out->minute = (uint8_t)(sec % 60ULL);
+    sec /= 60ULL;
+    out->hour   = (uint8_t)(sec % 24ULL);
+    uint64_t days = sec / 24ULL;
+
+    uint32_t year = 1970U;
+    for (;;) {
+        uint64_t dy = is_leap_year(year) ? 366ULL : 365ULL;
+        if (days < dy) break;
+        days -= dy;
+        year++;
+    }
+    static const uint8_t mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    uint32_t month = 0;
+    for (; month < 12U; month++) {
+        uint64_t dm = mdays[month];
+        if (month == 1U && is_leap_year(year)) dm = 29ULL;
+        if (days < dm) break;
+        days -= dm;
+    }
+    out->year  = (uint16_t)year;
+    out->month = (uint8_t)(month + 1U);
+    out->day   = (uint8_t)(days + 1U);
+    return true;
+}
+
 void hal_cpu_relax(void) {
     __asm__ volatile("yield" ::: "memory");
 }
@@ -76,7 +125,7 @@ void hal_irq_enable(void) {
 bool hal_irq_save(void) {
     uint64_t daif;
     __asm__ volatile("mrs %0, daif\nmsr daifset, #2" : "=r"(daif) :: "memory");
-    return (daif & (1ULL << 7)) == 0; /* true if IRQs were enabled */
+    return (daif & (1ULL << 7)) == 0;
 }
 
 void hal_irq_restore(bool state) {
@@ -107,9 +156,8 @@ uint64_t hal_syscall_invoke(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
 }
 
 __attribute__((noreturn)) void hal_exit(int code) {
-    /* ARM64 Semihosting SYS_EXIT_EXTENDED (0x20): exits QEMU with exact exit code */
     uint64_t params[2] = {
-        0x20026ULL, /* ADP_Stopped_ApplicationExit */
+        0x20026ULL,
         (uint64_t)(code == 0 ? 0 : 1),
     };
     register uint64_t x0 __asm__("x0") = 0x20ULL;
@@ -127,12 +175,15 @@ static hal_fb_info_t g_fb_info;
 bool hal_fb_init(uint32_t width, uint32_t height, hal_fb_info_t *out) {
     if (width == 0 || width > HAL_FB_MAX_W) width = HAL_FB_MAX_W;
     if (height == 0 || height > HAL_FB_MAX_H) height = HAL_FB_MAX_H;
-    g_fb_info.addr        = g_fb_offscreen;
-    g_fb_info.width       = width;
-    g_fb_info.height      = height;
-    g_fb_info.pitch       = width * 4U;
-    g_fb_info.bpp         = 32;
-    g_fb_info.is_hardware = false;
+    g_fb_info.addr          = g_fb_offscreen;
+    g_fb_info.width         = width;
+    g_fb_info.height        = height;
+    g_fb_info.pitch         = width * 4U;
+    g_fb_info.pitch_bytes   = (uint64_t)width * 4ULL;
+    g_fb_info.fb_size_bytes = g_fb_info.pitch_bytes * (uint64_t)height;
+    g_fb_info.scale_x100    = hal_fb_recommended_scale(width, height);
+    g_fb_info.bpp           = 32;
+    g_fb_info.is_hardware   = false;
     if (out) *out = g_fb_info;
     return true;
 }

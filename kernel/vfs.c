@@ -173,7 +173,7 @@ static ssize_t proc_uptime(char *buf, size_t cap) {
     uint64_t now   = hal_read_cycles();
     uint64_t delta = (now >= g_boot_cycles) ? (now - g_boot_cycles) : 0;
     uint64_t freq  = hal_counter_freq_hz();
-    uint64_t ms    = (freq >= 1000) ? (delta / (freq / 1000)) : 0;
+    uint64_t ms    = hal_uptime_ms();
     uint64_t secs  = ms / 1000;
     uint64_t rem   = ms % 1000;
     int n = ksnprintf(buf, cap,
@@ -220,7 +220,7 @@ void vfs_init(void) {
     char os_rel[256];
     ksnprintf(os_rel, sizeof(os_rel),
         "NAME=\"RexOS\"\n"
-        "VERSION=\"0.2.0\"\n"
+        "VERSION=\"0.3.0\"\n"
         "KERNEL=\"rexkernel\"\n"
         "ARCH=\"%s\"\n"
         "DESKTOP=\"RexDE\"\n",
@@ -229,17 +229,24 @@ void vfs_init(void) {
     seed_text_file("/etc/hostname", "rexos\n");
 
     seed_text_file("/home/alex/welcome.txt",
-        "RexOS v0.2.0 on rexkernel\n"
+        "RexOS v0.3.0 on rexkernel\n"
         "--------------------------------------\n"
-        "Bare-metal multi-arch OS:\n"
+        "Windows 11-grade bare-metal multi-arch OS:\n"
         "  Targets: x86_64 + aarch64\n"
-        "  Memory:  O(1) PMM + 64B Slab + VMM\n"
-        "  IPC:     Lock-free SPSC & MPSC\n"
-        "  Sched:   O(1) 64-prio bitmap\n"
-        "  FS:      RamFS + /proc + rexsh\n"
-        "  UI:      RexDE 32bpp compositor\n"
+        "  Memory:  1 EB (2^60 B) sparse PMM + LA57 VMM\n"
+        "  Display: 16K (15360x8640) 64-bit stride + DPI\n"
+        "  Binaries: Native ELF64 loader & verifier\n"
+        "  Clock:   CMOS RTC (x86_64) / PL031 (aarch64)\n"
+        "  UI:      RexDE Acrylic compositor + 7 apps\n"
         "\n"
-        "Type 'help' in RexTerm to explore.\n");
+        "Type 'help' or 'date' in Terminal to explore.\n");
+
+    seed_text_file("/home/alex/notes.txt",
+        "Alex's RexOS Notes\n"
+        "==================\n"
+        "- Open File Explorer to browse /etc, /proc, /home/alex\n"
+        "- Edit this note in Notepad and click Save to persist in VFS!\n"
+        "- Try Settings to switch Dark/Light theme and Wallpapers.\n");
 
     seed_text_file("/home/alex/architecture.txt",
         "RexKernel Architecture Notes\n"

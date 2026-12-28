@@ -26,6 +26,8 @@ KERNEL_SRCS := \
 	kernel/shell.c \
 	kernel/gfx.c \
 	kernel/font8x16.c \
+	kernel/fonts_aa.c \
+	kernel/elf.c \
 	kernel/de.c \
 	kernel/selftest.c
 
