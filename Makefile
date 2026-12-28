@@ -26,6 +26,7 @@ KERNEL_SRCS := \
 	kernel/shell.c \
 	kernel/gfx.c \
 	kernel/font8x16.c \
+	kernel/de.c \
 	kernel/selftest.c
 
 X86_ASM_SRCS := arch/x86_64/boot.S arch/x86_64/entry.S
@@ -48,7 +49,7 @@ X86_ELF64 := $(BUILD_DIR)/rexkernel-x86_64.elf64
 X86_ELF   := $(BUILD_DIR)/rexkernel-x86_64.elf
 ARM_ELF   := $(BUILD_DIR)/rexkernel-aarch64.elf
 
-.PHONY: all build-x86_64 build-aarch64 test-x86_64 test-aarch64 test clean
+.PHONY: all build-x86_64 build-aarch64 build-gui-x86_64 test-x86_64 test-aarch64 test screenshot-x86_64 run-gui-x86_64 clean
 
 all: build-x86_64 build-aarch64
 
@@ -104,3 +105,34 @@ test: test-x86_64 test-aarch64
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Interactive / Screenshot GUI build (REX_GUI_MODE=1)
+X86_GUI_OBJ_DIR := $(BUILD_DIR)/obj-x86_64-gui
+X86_GUI_OBJS    := $(patsubst %.S,$(X86_GUI_OBJ_DIR)/%.o,$(X86_ASM_SRCS)) \
+                   $(patsubst %.c,$(X86_GUI_OBJ_DIR)/%.o,$(X86_C_SRCS))
+X86_GUI_ELF64   := $(BUILD_DIR)/rexos-gui-x86_64.elf64
+X86_GUI_ELF     := $(BUILD_DIR)/rexos-gui-x86_64.elf
+
+$(X86_GUI_OBJ_DIR)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(X86_ASFLAGS) -DREX_GUI_MODE=1 -c $< -o $@
+
+$(X86_GUI_OBJ_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(X86_CFLAGS) -DREX_GUI_MODE=1 -c $< -o $@
+
+$(X86_GUI_ELF64): $(X86_GUI_OBJS) arch/x86_64/linker.ld
+	@mkdir -p $(BUILD_DIR)
+	$(LD) -T arch/x86_64/linker.ld -nostdlib --gc-sections -o $@ $(X86_GUI_OBJS)
+
+$(X86_GUI_ELF): $(X86_GUI_ELF64)
+	$(OBJCOPY) -O elf32-i386 $< $@
+
+build-gui-x86_64: $(X86_GUI_ELF)
+
+screenshot-x86_64: build-gui-x86_64
+	@mkdir -p screenshots
+	@python3 tools/capture_screenshot.py $(X86_GUI_ELF) screenshots/rexde-x86_64.png
+
+run-gui-x86_64: build-gui-x86_64
+	qemu-system-x86_64 -machine q35 -cpu max -m 256M -vga std -serial stdio -kernel $(X86_GUI_ELF)

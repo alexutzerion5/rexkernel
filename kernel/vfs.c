@@ -230,13 +230,16 @@ void vfs_init(void) {
 
     seed_text_file("/home/alex/welcome.txt",
         "RexOS v0.2.0 on rexkernel\n"
-        "----------------------------------------\n"
-        "Bare-metal multi-arch OS (x86_64 + aarch64).\n"
-        "Subsystems: O(1) PMM, 64B Slab, 4-level VMM,\n"
-        "Lock-free SPSC/MPSC IPC, O(1) Priority Sched,\n"
-        "Hierarchical RamFS/VFS, rexsh, and RexDE.\n"
+        "--------------------------------------\n"
+        "Bare-metal multi-arch OS:\n"
+        "  Targets: x86_64 + aarch64\n"
+        "  Memory:  O(1) PMM + 64B Slab + VMM\n"
+        "  IPC:     Lock-free SPSC & MPSC\n"
+        "  Sched:   O(1) 64-prio bitmap\n"
+        "  FS:      RamFS + /proc + rexsh\n"
+        "  UI:      RexDE 32bpp compositor\n"
         "\n"
-        "Type 'help' in RexTerm to inspect the kernel.\n");
+        "Type 'help' in RexTerm to explore.\n");
 
     seed_text_file("/home/alex/architecture.txt",
         "RexKernel Architecture Notes\n"

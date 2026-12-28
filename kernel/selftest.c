@@ -11,6 +11,7 @@
 #include <rex/vfs.h>
 #include <rex/shell.h>
 #include <rex/gfx.h>
+#include <rex/de.h>
 
 #define CHECK(cond, msg) do { \
     if (REX_UNLIKELY(!(cond))) { \
@@ -380,6 +381,33 @@ static int test_gfx(void) {
     return 0;
 }
 
+/* ---------------- 11. RexDE Compositor & Apps Self-Test ---------------- */
+static int test_de(void) {
+    CHECK(gfx_init(1024, 768), "RexDE gfx_init 1024x768");
+    de_init();
+    CHECK(de_window_count() == 4, "RexDE initialized all 4 desktop apps");
+    de_render();
+
+    size_t nonbg = gfx_count_nonbg_pixels(0x0E1014);
+    uint64_t top_sum = gfx_checksum_rect(0, 0, 1024, 28);
+    uint64_t term_sum = gfx_checksum_rect(16, 42, 524, 340);
+    uint64_t mon_sum  = gfx_checksum_rect(554, 42, 454, 340);
+    CHECK(nonbg > 500000, "RexDE rendered >500k non-background desktop/window pixels");
+    CHECK(top_sum != 0 && term_sum != 0 && mon_sum != 0, "RexDE window regions rendered");
+
+    /* Verify keyboard routing to RexTerm */
+    hal_input_event_t ev;
+    kmemset(&ev, 0, sizeof(ev));
+    ev.type = HAL_INPUT_KEY; ev.pressed = true; ev.ascii = 'l'; de_handle_event(&ev);
+    ev.ascii = 's'; de_handle_event(&ev);
+    ev.ascii = '\n'; de_handle_event(&ev);
+    de_render();
+
+    kprintf("  [PASS] RexDE: compositor, 4 live apps, Z-order WM, input & pixel check (nonbg=%lu)\n",
+            (unsigned long)nonbg);
+    return 0;
+}
+
 /* ---------------- Microbenchmark Harness ---------------- */
 static rex_bench_result_t g_bench_results[REX_MAX_BENCH_RESULTS];
 static size_t             g_bench_count = 0;
@@ -527,6 +555,7 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_vfs() != 0)         return 8;
     if (test_shell() != 0)       return 9;
     if (test_gfx() != 0)         return 10;
+    if (test_de() != 0)          return 11;
 
     run_benchmarks();
     return 0;

@@ -6,17 +6,31 @@
 #include <rex/sched.h>
 #include <rex/syscall.h>
 #include <rex/vfs.h>
+#include <rex/gfx.h>
+#include <rex/de.h>
 #include <rex/test.h>
 
 /* Linker-provided physical memory pool symbols */
 extern char _pmm_pool_start[];
 extern char _pmm_pool_end[];
 
+#if defined(REX_GUI_MODE) && (REX_GUI_MODE == 1)
+static void gui_telem_worker(void *arg) {
+    REX_UNUSED(arg);
+    for (;;) { sched_yield(); }
+}
+
+static void gui_idle_worker(void *arg) {
+    REX_UNUSED(arg);
+    for (;;) { sched_yield(); }
+}
+#endif
+
 void kmain(void) {
     hal_init();
 
     kprintf("\n========================================================\n");
-    kprintf("  REXKERNEL v0.1.0  [%s]  Zero-Bloat Multi-Arch Kernel\n", hal_arch_name());
+    kprintf("  REXOS v0.2.0 / REXKERNEL  [%s]  Bare-Metal OS + RexDE\n", hal_arch_name());
     kprintf("========================================================\n");
 
     uintptr_t pool_start = (uintptr_t)_pmm_pool_start;
@@ -41,6 +55,23 @@ void kmain(void) {
     vfs_init();
     kprintf("[INIT] VFS/RamFS: mounted / (/etc, /proc, /home/alex, /tmp)\n");
 
+#if defined(REX_GUI_MODE) && (REX_GUI_MODE == 1)
+    /* Populate live hardware-counter benchmark table before launching desktop */
+    rex_run_benchmarks_only();
+
+    gfx_init(1024, 768);
+    kprintf("[INIT] Framebuffer: %ux%ux32bpp (hardware=%s)\n",
+            gfx_width(), gfx_height(), gfx_is_hardware() ? "Bochs-VBE" : "offscreen");
+
+    hal_input_init();
+    sched_spawn(gui_telem_worker, NULL, 40, "rex_telem");
+    sched_spawn(gui_idle_worker,  NULL, 63, "rex_idle");
+    de_init();
+    de_render();
+    kprintf("[REXDE] READY\n");
+
+    de_run_loop();
+#else
     int rc = rex_run_selftests_and_benchmarks();
     if (rc == 0) {
         kprintf("\n[REXKERNEL] ALL TESTS PASSED (exit=0)\n");
@@ -49,4 +80,5 @@ void kmain(void) {
     }
 
     hal_exit(rc);
+#endif
 }
