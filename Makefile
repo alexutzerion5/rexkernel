@@ -25,6 +25,9 @@ KERNEL_SRCS := \
 	kernel/vfs.c \
 	kernel/ata.c \
 	kernel/fat32.c \
+	kernel/pci.c \
+	kernel/e1000.c \
+	kernel/net.c \
 	kernel/shell.c \
 	kernel/gfx.c \
 	kernel/font8x16.c \
@@ -55,7 +58,7 @@ X86_ELF64 := $(BUILD_DIR)/rexkernel-x86_64.elf64
 X86_ELF   := $(BUILD_DIR)/rexkernel-x86_64.elf
 ARM_ELF   := $(BUILD_DIR)/rexkernel-aarch64.elf
 
-.PHONY: all build-x86_64 build-aarch64 build-gui-x86_64 test-x86_64 test-aarch64 test disk test-disk iso test-iso screenshot-x86_64 run-gui-x86_64 clean
+.PHONY: all build-x86_64 build-aarch64 build-gui-x86_64 test-x86_64 test-aarch64 test disk test-disk iso test-iso test-net screenshot-x86_64 run-gui-x86_64 clean
 
 all: build-x86_64 build-aarch64
 
@@ -213,3 +216,27 @@ test-iso: iso
 		-cdrom $(ISO_IMG) -boot d 2>/dev/null); \
 	echo "$$out" | head -n 25; \
 	echo "$$out" | grep -q "REXOS" && echo "$$out" | grep -q "\[REXDE\] READY" && echo "[PASS] Bootable ISO verified in QEMU!"
+
+test-net: build-x86_64
+	@echo "=== Live E1000 Networking Test (DHCP + ICMP Ping + TCP HTTP GET) ==="
+	@set +e; \
+	rm -rf $(BUILD_DIR)/http_test && mkdir -p $(BUILD_DIR)/http_test; \
+	printf "REXOS-TCP-HTTP-OK-V04\n" > $(BUILD_DIR)/http_test/index.html; \
+	python3 -m http.server 18080 --bind 127.0.0.1 --directory $(BUILD_DIR)/http_test >/dev/null 2>&1 & \
+	HTTP_PID=$$!; \
+	sleep 0.5; \
+	out=$$(timeout 30 qemu-system-x86_64 \
+		-machine pc -cpu max -m 256M \
+		-nographic -no-reboot \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		-netdev user,id=n0 -device e1000,netdev=n0 \
+		-kernel $(X86_ELF)); \
+	rc=$$?; \
+	kill $$HTTP_PID 2>/dev/null || true; \
+	wait $$HTTP_PID 2>/dev/null || true; \
+	echo "$$out" | grep -E "PCI:|Net:|NET-DHCP|NET-PING|NET-HTTP|REXOS-TCP-HTTP|PASS.*Network|ALL TESTS PASSED|FAIL"; \
+	if [ "$$rc" -ne 1 ]; then echo "QEMU net test unexpected exit $$rc"; exit 1; fi; \
+	echo "$$out" | grep -q "NET-DHCP.*10\.0\.2\.15" || { echo "Missing DHCP 10.0.2.15"; exit 1; }; \
+	echo "$$out" | grep -q "NET-PING.*10\.0\.2\.2" || { echo "Missing ICMP reply from 10.0.2.2"; exit 1; }; \
+	echo "$$out" | grep -q "REXOS-TCP-HTTP-OK-V04" || { echo "Missing TCP HTTP response payload"; exit 1; }; \
+	echo "[PASS] Live E1000 DHCP + ICMP + TCP HTTP GET verified in QEMU!"

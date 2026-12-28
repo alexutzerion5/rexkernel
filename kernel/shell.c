@@ -1,4 +1,6 @@
 #include <rex/shell.h>
+#include <rex/pci.h>
+#include <rex/net.h>
 #include <rex/vfs.h>
 #include <rex/pmm.h>
 #include <rex/slab.h>
@@ -314,6 +316,95 @@ int rexsh_exec(rexsh_state_t *sh, const char *cmdline) {
             }
             sh_puts(sh, "\n");
         }
+        return 0;
+    }
+
+
+    if (kstrcmp(cmd, "lspci") == 0) {
+        size_t n = pci_device_count();
+        sh_printf(sh, "PCI devices (%lu):\n", (unsigned long)n);
+        for (size_t i = 0; i < n; i++) {
+            const pci_device_t *d = pci_get_device(i);
+            if (!d) continue;
+            sh_printf(sh, "  %02u:%02u.%u  %04x:%04x  class=%02x:%02x  BAR0=0x%08x\n",
+                      (unsigned)d->bus, (unsigned)d->slot, (unsigned)d->func,
+                      (unsigned)d->vendor_id, (unsigned)d->device_id,
+                      (unsigned)d->class_code, (unsigned)d->subclass,
+                      (unsigned)d->bar[0]);
+        }
+        return 0;
+    }
+
+    if (kstrcmp(cmd, "ifconfig") == 0 || kstrcmp(cmd, "net") == 0) {
+        net_info_t ni;
+        net_get_info(&ni);
+        if (!ni.present) {
+            sh_puts(sh, "eth0: no Intel E1000 NIC detected\n");
+            return 0;
+        }
+        char ip_s[20], nm_s[20], gw_s[20], dns_s[20];
+        net_format_ip(ni.ip, ip_s, sizeof(ip_s));
+        net_format_ip(ni.netmask, nm_s, sizeof(nm_s));
+        net_format_ip(ni.gateway, gw_s, sizeof(gw_s));
+        net_format_ip(ni.dns, dns_s, sizeof(dns_s));
+        sh_printf(sh, "eth0: Intel E1000  link=%s  dhcp=%s\n",
+                  ni.link_up ? "UP" : "DOWN", ni.dhcp_ok ? "OK" : "NONE");
+        sh_printf(sh, "  MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
+                  ni.mac[0], ni.mac[1], ni.mac[2], ni.mac[3], ni.mac[4], ni.mac[5]);
+        sh_printf(sh, "  IPv4: %s  mask: %s\n", ip_s, nm_s);
+        sh_printf(sh, "  GW:   %s  DNS:  %s\n", gw_s, dns_s);
+        sh_printf(sh, "  TX: %lu pkts (%lu B)  RX: %lu pkts (%lu B)\n",
+                  (unsigned long)ni.tx_packets, (unsigned long)ni.tx_bytes,
+                  (unsigned long)ni.rx_packets, (unsigned long)ni.rx_bytes);
+        return 0;
+    }
+
+    if (kstrcmp(cmd, "ping") == 0) {
+        if (argc < 2) {
+            sh_puts(sh, "usage: ping <ipv4>\n");
+            return -1;
+        }
+        uint32_t ip = 0;
+        if (!net_parse_ip(argv[1], &ip)) {
+            sh_printf(sh, "ping: invalid IPv4 '%s'\n", argv[1]);
+            return -1;
+        }
+        uint32_t rtt = 0;
+        if (net_ping(ip, &rtt)) {
+            sh_printf(sh, "64 bytes from %s: icmp_seq=1 ttl=64 time=%u ms\n", argv[1], (unsigned)rtt);
+            return 0;
+        } else {
+            sh_printf(sh, "ping: %s timed out / unreachable\n", argv[1]);
+            return -1;
+        }
+    }
+
+    if (kstrcmp(cmd, "httpget") == 0) {
+        if (argc < 4) {
+            sh_puts(sh, "usage: httpget <ipv4> <port> <path>\n");
+            return -1;
+        }
+        uint32_t ip = 0;
+        if (!net_parse_ip(argv[1], &ip)) {
+            sh_printf(sh, "httpget: invalid IPv4 '%s'\n", argv[1]);
+            return -1;
+        }
+        uint32_t port = 0;
+        for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++) {
+            port = port * 10U + (uint32_t)(*p - '0');
+        }
+        if (port == 0 || port > 65535U) {
+            sh_printf(sh, "httpget: invalid port '%s'\n", argv[2]);
+            return -1;
+        }
+        char resp[1024];
+        ssize_t n = net_http_get(ip, (uint16_t)port, argv[3], resp, sizeof(resp));
+        if (n < 0) {
+            sh_printf(sh, "httpget: TCP connection failed to %s:%u\n", argv[1], (unsigned)port);
+            return -1;
+        }
+        sh_puts(sh, resp);
+        if (n > 0 && resp[n - 1] != '\n') sh_puts(sh, "\n");
         return 0;
     }
 

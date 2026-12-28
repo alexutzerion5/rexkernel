@@ -11,6 +11,8 @@
 #include <rex/vfs.h>
 #include <rex/blk.h>
 #include <rex/fat32.h>
+#include <rex/pci.h>
+#include <rex/net.h>
 #include <rex/shell.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
@@ -741,6 +743,51 @@ static int test_fat32_disk(void) {
     return 0;
 }
 
+
+/* 17. PCI + Intel E1000 + ARP/IPv4/ICMP/DHCP/TCP Network Stack test */
+static int test_network(void) {
+    /* Pure protocol helpers verified on all architectures */
+    uint32_t parsed = 0;
+    CHECK(net_parse_ip("10.0.2.15", &parsed) && parsed == 0x0A00020FU, "net_parse_ip 10.0.2.15");
+    char fmt[20];
+    net_format_ip(parsed, fmt, sizeof(fmt));
+    CHECK(kstrcmp(fmt, "10.0.2.15") == 0, "net_format_ip round-trip");
+
+    /* RFC 1071 sample IPv4 header checksum -> 0 when verified over header including checksum */
+    static const uint8_t hdr[20] = {
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0xb8, 0x61, 0xc0, 0xa8, 0x00, 0x01,
+        0xc0, 0xa8, 0x00, 0xc7
+    };
+    CHECK(net_checksum16(hdr, sizeof(hdr)) == 0U, "RFC 1071 IPv4 checksum verification");
+
+    if (net_is_present()) {
+        net_info_t ni;
+        net_get_info(&ni);
+        CHECK(ni.dhcp_ok && ni.ip != 0U && ni.gateway != 0U, "E1000 DHCP lease acquired");
+        char ip_s[20], gw_s[20];
+        net_format_ip(ni.ip, ip_s, sizeof(ip_s));
+        net_format_ip(ni.gateway, gw_s, sizeof(gw_s));
+        kprintf("[NET-DHCP] IP=%s GW=%s\n", ip_s, gw_s);
+
+        uint32_t rtt = 0;
+        CHECK(net_ping(ni.gateway, &rtt), "ICMP ping to DHCP gateway");
+        kprintf("[NET-PING] Reply from %s time=%u ms\n", gw_s, (unsigned)rtt);
+
+        /* Optional live TCP HTTP GET test when host test server is listening on gateway:18080 */
+        char http_buf[512];
+        ssize_t hn = net_http_get(ni.gateway, 18080U, "/", http_buf, sizeof(http_buf));
+        if (hn > 0) {
+            kprintf("[NET-HTTP] Received %ld bytes over TCP:\n%s\n", (long)hn, http_buf);
+        }
+        kprintf("[PASS] Network Stack (E1000 live: DHCP=%s, ICMP ping %s=%ums)\n", ip_s, gw_s, (unsigned)rtt);
+    } else {
+        kprintf("[PASS] Network Stack (IPv4/checksum/parser verified; PCI devs=%lu, no E1000 attached)\n",
+                (unsigned long)pci_device_count());
+    }
+    return 0;
+}
+
 int rex_run_selftests_and_benchmarks(void) {
     kprintf("\n--- Self-Test Suite [%s] ---\n", hal_arch_name());
     if (test_pmm() != 0)         return 1;
@@ -759,6 +806,7 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_1eb_ram() != 0)     return 14;
     if (test_16k_display() != 0) return 15;
     if (test_fat32_disk() != 0)  return 16;
+    if (test_network() != 0)     return 17;
 
     run_benchmarks();
     return 0;

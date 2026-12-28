@@ -8,6 +8,8 @@
 #include <rex/vfs.h>
 #include <rex/blk.h>
 #include <rex/fat32.h>
+#include <rex/pci.h>
+#include <rex/net.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
 #include <rex/test.h>
@@ -32,7 +34,7 @@ void kmain(void) {
     hal_init();
 
     kprintf("\n========================================================\n");
-    kprintf("  REXOS v0.3.0 / REXKERNEL  [%s]  Bare-Metal OS + RexDE\n", hal_arch_name());
+    kprintf("  REXOS v0.4.0 / REXKERNEL  [%s]  Bare-Metal OS + RexDE\n", hal_arch_name());
     kprintf("========================================================\n");
 
     uintptr_t pool_start = (uintptr_t)_pmm_pool_start;
@@ -72,6 +74,22 @@ void kmain(void) {
         } else {
             kprintf("[INIT] FAT32: no valid FAT32 volume found on block device\n");
         }
+    }
+
+    pci_init();
+    kprintf("[INIT] PCI: enumerated %lu devices\n", (unsigned long)pci_device_count());
+
+    if (net_init()) {
+        net_info_t ni;
+        net_get_info(&ni);
+        char ip_s[20], gw_s[20];
+        net_format_ip(ni.ip, ip_s, sizeof(ip_s));
+        net_format_ip(ni.gateway, gw_s, sizeof(gw_s));
+        kprintf("[INIT] Net: Intel E1000 MAC=%02x:%02x:%02x:%02x:%02x:%02x DHCP=%s IP=%s GW=%s\n",
+                ni.mac[0], ni.mac[1], ni.mac[2], ni.mac[3], ni.mac[4], ni.mac[5],
+                ni.dhcp_ok ? "OK" : "NONE", ip_s, gw_s);
+    } else {
+        kprintf("[INIT] Net: no E1000 NIC detected\n");
     }
 
 #if defined(REX_GUI_MODE) && (REX_GUI_MODE == 1)
