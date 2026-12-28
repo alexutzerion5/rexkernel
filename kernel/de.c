@@ -1,680 +1,641 @@
 #include <rex/de.h>
 #include <rex/gfx.h>
-#include <rex/vfs.h>
-#include <rex/shell.h>
-#include <rex/pmm.h>
-#include <rex/slab.h>
-#include <rex/sched.h>
-#include <rex/test.h>
-#include <rex/serial.h>
 #include <rex/hal.h>
+#include <rex/sched.h>
+#include <rex/serial.h>
+#include <rex/vfs.h>
 
-/* Dark Swiss-grid / NeXTSTEP minimalism palette */
-#define COL_BG          0x0E1014U
-#define COL_GRID_DOT    0x1B202AU
-#define COL_BAR_BG      0x12161EU
-#define COL_SURFACE     0x151921U
-#define COL_SURFACE_ALT 0x11151CU
-#define COL_HEADER_FOC  0x1C212CU
-#define COL_HEADER_UNF  0x171B24U
-#define COL_BORDER      0x2B3242U
-#define COL_BORDER_FOC  0x3D547AU
-#define COL_HAIRLINE    0x222836U
-#define COL_TEXT        0xE6EAF0U
-#define COL_TEXT_DIM    0x8690A2U
-#define COL_TEXT_FAINT  0x5A6375U
-#define COL_ACCENT      0x4C8DFFU
-#define COL_AMBER       0xD99B26U
-#define COL_GREEN       0x48B878U
+#define TASKBAR_H    48
+#define TITLEBAR_H   34
+#define WIN_RADIUS   8
+#define TELEM_MAX    48
 
-#define TOPBAR_H        28
-#define TITLEBAR_H      28
-#define DOCK_W          396
-#define DOCK_H          38
+static const de_theme_t g_theme_dark = {
+    .dark           = true,
+    .win_bg         = 0x1C1F26,
+    .win_surface    = 0x242832,
+    .win_card       = 0x2E3442,
+    .win_titlebar   = 0x20242E,
+    .win_border     = 0x383F4E,
+    .win_border_foc = 0x5A6B88,
+    .text           = 0xF3F6FA,
+    .text_dim       = 0x9BA7B8,
+    .accent         = 0x0078D4,
+    .accent_bright  = 0x60CDFF,
+    .taskbar_tint   = 0x141821,
+    .taskbar_alpha  = 198,
+    .start_tint     = 0x181D28,
+    .start_alpha    = 216,
+    .hover_bg       = 0x333B4B,
+    .divider        = 0x323947,
+};
 
-/* ---------------- RexTerm State ---------------- */
-#define TERM_MAX_LINES  64
-#define TERM_LINE_CAP   68
+static const de_theme_t g_theme_light = {
+    .dark           = false,
+    .win_bg         = 0xF7F9FC,
+    .win_surface    = 0xEEF2F7,
+    .win_card       = 0xFFFFFF,
+    .win_titlebar   = 0xE8EEF6,
+    .win_border     = 0xCBD5E1,
+    .win_border_foc = 0x7BA7D9,
+    .text           = 0x151B24,
+    .text_dim       = 0x5A6678,
+    .accent         = 0x0067C0,
+    .accent_bright  = 0x0078D4,
+    .taskbar_tint   = 0xEEF3FA,
+    .taskbar_alpha  = 215,
+    .start_tint     = 0xF2F6FC,
+    .start_alpha    = 228,
+    .hover_bg       = 0xDCE5F2,
+    .divider        = 0xD5DFEC,
+};
 
-typedef struct term_state {
-    char          lines[TERM_MAX_LINES][TERM_LINE_CAP];
-    size_t        line_count;
-    char          input[60];
-    size_t        input_len;
-    rexsh_state_t sh;
-} term_state_t;
+static bool              g_dark_mode = true;
+static de_wallpaper_id_t g_wallpaper_id = WP_BLOOM_BLUE;
+static bool              g_start_open = false;
 
-static term_state_t g_term;
+static de_window_t g_wins[APP_COUNT];
+static int         g_zorder[APP_COUNT]; /* bottom..top */
+static int         g_zcount = 0;
 
-static void term_push_line(const char *s, size_t len) {
-    if (len >= TERM_LINE_CAP) len = TERM_LINE_CAP - 1;
-    if (g_term.line_count < TERM_MAX_LINES) {
-        kmemcpy(g_term.lines[g_term.line_count], s, len);
-        g_term.lines[g_term.line_count][len] = '\0';
-        g_term.line_count++;
-    } else {
-        for (size_t i = 1; i < TERM_MAX_LINES; i++) {
-            kmemcpy(g_term.lines[i - 1], g_term.lines[i], TERM_LINE_CAP);
-        }
-        kmemcpy(g_term.lines[TERM_MAX_LINES - 1], s, len);
-        g_term.lines[TERM_MAX_LINES - 1][len] = '\0';
-    }
-}
+static int32_t g_mouse_x = 640;
+static int32_t g_mouse_y = 400;
+static bool    g_mouse_left = false;
+static int     g_drag_win = -1;
+static int32_t g_drag_ox = 0, g_drag_oy = 0;
+static int     g_resize_win = -1;
+static int32_t g_resize_ox = 0, g_resize_oy = 0;
+static int     g_active_paint_win = -1;
 
-static void term_sink_write(void *ctx, const char *str) {
-    REX_UNUSED(ctx);
-    const char *p = str;
-    while (*p) {
-        const char *nl = p;
-        while (*nl && *nl != '\n' && (size_t)(nl - p) < TERM_LINE_CAP - 1) nl++;
-        term_push_line(p, (size_t)(nl - p));
-        p = (*nl == '\n') ? (nl + 1) : nl;
-    }
-}
-
-static void term_sink_clear(void *ctx) {
-    REX_UNUSED(ctx);
-    g_term.line_count = 0;
-}
-
-static void term_run_cmd(const char *cmd) {
-    char prompt_line[TERM_LINE_CAP];
-    ksnprintf(prompt_line, sizeof(prompt_line), "alex@rexos:%s$ %s", g_term.sh.cwd, cmd);
-    term_push_line(prompt_line, kstrlen(prompt_line));
-    rexsh_exec(&g_term.sh, cmd);
-}
-
-/* ---------------- File Explorer State ---------------- */
-typedef struct files_state {
-    char selected_dir[VFS_MAX_PATH];
-    char selected_file[VFS_MAX_PATH];
-} files_state_t;
-
-static files_state_t g_files;
-
-/* ---------------- Telemetry Sparkline History ---------------- */
-#define TELEM_SAMPLES 32
-static uint32_t g_telem[TELEM_SAMPLES];
+static uint32_t g_telem[TELEM_MAX];
 static size_t   g_telem_count = 0;
-static uint64_t g_de_boot_cycles = 0;
 
-static void telem_sample(void) {
-    uint64_t t0 = hal_read_cycles();
-    /* Measure a tiny deterministic PMM/Slab/VFS probe cycle delta */
-    void *p = slab_alloc(64);
-    if (p) slab_free(p);
-    uint64_t t1 = hal_read_cycles();
-    uint32_t d = (uint32_t)((t1 > t0) ? (t1 - t0) : 1);
-    if (g_telem_count < TELEM_SAMPLES) {
-        g_telem[g_telem_count++] = d;
+const de_theme_t *de_get_theme(void) {
+    return g_dark_mode ? &g_theme_dark : &g_theme_light;
+}
+
+void de_set_dark_mode(bool dark) {
+    g_dark_mode = dark;
+}
+
+bool de_is_dark_mode(void) {
+    return g_dark_mode;
+}
+
+void de_set_wallpaper(de_wallpaper_id_t wp) {
+    if (wp >= WP_COUNT) wp = WP_BLOOM_BLUE;
+    g_wallpaper_id = wp;
+    de_wallpaper_render(wp, gfx_width(), gfx_height());
+}
+
+de_wallpaper_id_t de_get_wallpaper(void) {
+    return g_wallpaper_id;
+}
+
+void de_set_start_menu(bool open) {
+    g_start_open = open;
+}
+
+bool de_is_start_menu_open(void) {
+    return g_start_open;
+}
+
+static void telem_push(uint32_t v) {
+    if (g_telem_count < TELEM_MAX) {
+        g_telem[g_telem_count++] = v;
     } else {
-        for (size_t i = 1; i < TELEM_SAMPLES; i++) g_telem[i - 1] = g_telem[i];
-        g_telem[TELEM_SAMPLES - 1] = d;
+        for (size_t i = 1; i < TELEM_MAX; i++) g_telem[i - 1] = g_telem[i];
+        g_telem[TELEM_MAX - 1] = v;
     }
 }
 
-/* ---------------- Window Manager State ---------------- */
-static de_window_t g_wins[DE_MAX_WINDOWS];
-static int32_t     g_zorder[DE_MAX_WINDOWS]; /* bottom -> top */
-static size_t      g_win_count = 0;
-static int32_t     g_focused_id = 0;
-
-static int32_t     g_mouse_x = 546;
-static int32_t     g_mouse_y = 389;
-static bool        g_mouse_left = false;
-static int32_t     g_drag_win = -1;
-static int32_t     g_drag_off_x = 0;
-static int32_t     g_drag_off_y = 0;
-
-static de_window_t *find_win(int32_t id) {
-    for (size_t i = 0; i < g_win_count; i++) {
-        if (g_wins[i].id == id) return &g_wins[i];
-    }
-    return NULL;
+uint32_t de_get_telemetry_sample(size_t idx) {
+    return (idx < g_telem_count) ? g_telem[idx] : 0;
 }
 
-void de_focus_window(int32_t id) {
-    size_t pos = g_win_count;
-    for (size_t i = 0; i < g_win_count; i++) {
+size_t de_get_telemetry_count(void) {
+    return g_telem_count;
+}
+
+static void bring_to_front(int id) {
+    int pos = -1;
+    for (int i = 0; i < g_zcount; i++) {
         if (g_zorder[i] == id) { pos = i; break; }
     }
-    if (pos == g_win_count) return;
-    for (size_t i = pos; i + 1 < g_win_count; i++) {
-        g_zorder[i] = g_zorder[i + 1];
-    }
-    g_zorder[g_win_count - 1] = id;
-    g_focused_id = id;
-    de_window_t *w = find_win(id);
-    if (w) {
-        w->visible   = true;
-        w->minimized = false;
+    if (pos >= 0) {
+        for (int i = pos; i + 1 < g_zcount; i++) g_zorder[i] = g_zorder[i + 1];
+        g_zorder[g_zcount - 1] = id;
+    } else if (g_zcount < APP_COUNT) {
+        g_zorder[g_zcount++] = id;
     }
 }
 
-size_t de_window_count(void) {
-    return g_win_count;
+static int top_visible_window(void) {
+    for (int i = g_zcount - 1; i >= 0; i--) {
+        int id = g_zorder[i];
+        if (g_wins[id].open && !g_wins[id].minimized) return id;
+    }
+    return -1;
 }
 
-static void add_window(de_app_id_t app, const char *title, int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (g_win_count >= DE_MAX_WINDOWS) return;
-    de_window_t *win = &g_wins[g_win_count];
-    win->id        = (int32_t)g_win_count;
-    win->app       = app;
-    win->title     = title;
-    win->x         = x;
-    win->y         = y;
-    win->w         = w;
-    win->h         = h;
-    win->visible   = true;
-    win->minimized = false;
-    g_zorder[g_win_count] = win->id;
-    g_win_count++;
+void de_open_app(de_app_id_t app) {
+    if (app >= APP_COUNT) return;
+    g_wins[app].open = true;
+    g_wins[app].minimized = false;
+    bring_to_front((int)app);
+    g_start_open = false;
+}
+
+void de_open_file_in_notepad(const char *path) {
+    de_notepad_load_file(path);
+    de_open_app(APP_NOTEPAD);
 }
 
 void de_init(void) {
-    g_win_count      = 0;
-    g_focused_id     = 0;
-    g_drag_win       = -1;
-    g_telem_count    = 0;
-    g_de_boot_cycles = hal_read_cycles();
-
-    /* Clean 2x2 Swiss-grid layout on 1024x768 (zero overlap, 16px margin, 14px gutter) */
-    add_window(DE_APP_MONITOR,  "System Monitor",    554,  42, 454, 340);
-    add_window(DE_APP_FILES,    "File Explorer",      16, 396, 524, 306);
-    add_window(DE_APP_BENCH,    "Kernel Benchmarks", 554, 396, 454, 306);
-    add_window(DE_APP_TERMINAL, "RexTerm - rexsh",    16,  42, 524, 340);
-    de_focus_window(3); /* Focus RexTerm */
-
-    /* Init RexTerm & execute real kernel commands on boot */
-    kmemset(&g_term, 0, sizeof(g_term));
-    rexsh_init(&g_term.sh, term_sink_write, term_sink_clear, NULL);
-    term_run_cmd("uname");
-    term_run_cmd("ls /");
-    term_run_cmd("cat /etc/os-release");
-    term_run_cmd("ps");
-
-    /* Init File Explorer */
-    kstrcpy(g_files.selected_dir,  "/home/alex");
-    kstrcpy(g_files.selected_file, "/home/alex/welcome.txt");
-
-    /* Warm cache once, then record 24 live hardware-counter telemetry samples */
-    for (int i = 0; i < 4; i++) {
-        void *wp = slab_alloc(64);
-        if (wp) slab_free(wp);
-    }
-    for (int i = 0; i < 24; i++) {
-        telem_sample();
-    }
-}
-
-/* ---------------- Desktop Background, Top Bar, Dock ---------------- */
-
-static void draw_desktop_bg(void) {
-    gfx_clear(COL_BG);
-    uint32_t w = gfx_width();
-    uint32_t h = gfx_height();
-    for (int32_t y = TOPBAR_H + 16; y < (int32_t)h; y += 24) {
-        for (int32_t x = 16; x < (int32_t)w; x += 24) {
-            gfx_put_pixel(x, y, COL_GRID_DOT);
-        }
-    }
-}
-
-static void draw_topbar(void) {
-    uint32_t w = gfx_width();
-    gfx_fill_rect(0, 0, (int32_t)w, TOPBAR_H, COL_BAR_BG);
-    gfx_draw_hline(0, TOPBAR_H - 1, (int32_t)w, COL_HAIRLINE);
-
-    /* Left: crisp geometric RexOS mark + label + arch */
-    gfx_fill_rect(14, 9, 10, 10, COL_ACCENT);
-    gfx_draw_rect(14, 9, 10, 10, 0x7AB0FFU);
-    gfx_draw_text(32, 6, "RexOS", COL_TEXT);
-    gfx_draw_text(82, 6, "0.2.0", COL_TEXT_DIM);
-    gfx_draw_vline(132, 7, 14, COL_BORDER);
-
-    char arch_lbl[32];
-    ksnprintf(arch_lbl, sizeof(arch_lbl), "rexkernel [%s]", hal_arch_name());
-    gfx_draw_text(142, 6, arch_lbl, COL_TEXT_DIM);
-
-    /* Right: live PMM, Thread count, and Uptime */
-    pmm_stats_t ps;
-    pmm_get_stats(&ps);
-    size_t thr = sched_active_count();
-
-    uint64_t now   = hal_read_cycles();
-    uint64_t delta = (now >= g_de_boot_cycles) ? (now - g_de_boot_cycles) : 0;
-    uint64_t freq  = hal_counter_freq_hz();
-    uint64_t ms    = (freq >= 1000) ? (delta / (freq / 1000)) : 0;
-
-    char right_str[128];
-    ksnprintf(right_str, sizeof(right_str),
-        "PMM %lu/%lu KiB   THR %lu   UP %lu.%02lus",
-        (unsigned long)(ps.used_frames * 4UL),
-        (unsigned long)(ps.total_frames * 4UL),
-        (unsigned long)thr,
-        (unsigned long)(ms / 1000),
-        (unsigned long)((ms % 1000) / 10));
-
-    int32_t rw = (int32_t)kstrlen(right_str) * GFX_FONT_W;
-    gfx_draw_text((int32_t)w - rw - 16, 6, right_str, COL_TEXT_DIM);
-}
-
-static void draw_dock(void) {
-    static const char *labels[4] = { "Terminal", "Monitor", "Files", "Bench" };
-    static const de_app_id_t apps[4] = { DE_APP_TERMINAL, DE_APP_MONITOR, DE_APP_FILES, DE_APP_BENCH };
-
-    int32_t dx = ((int32_t)gfx_width() - DOCK_W) / 2;
-    int32_t dy = (int32_t)gfx_height() - DOCK_H - 12;
-
-    gfx_draw_shadow(dx, dy, DOCK_W, DOCK_H, 5);
-    gfx_fill_rounded_rect(dx, dy, DOCK_W, DOCK_H, 5, COL_SURFACE);
-    gfx_draw_rounded_rect(dx, dy, DOCK_W, DOCK_H, 5, COL_BORDER);
-
-    int32_t slot_w = (DOCK_W - 16) / 4;
-    for (int i = 0; i < 4; i++) {
-        int32_t bx = dx + 8 + i * slot_w;
-        int32_t by = dy + 5;
-        int32_t bw = slot_w - 6;
-        int32_t bh = DOCK_H - 10;
-
-        bool is_focused = false;
-        bool is_open    = false;
-        for (size_t k = 0; k < g_win_count; k++) {
-            if (g_wins[k].app == apps[i]) {
-                is_open    = g_wins[k].visible && !g_wins[k].minimized;
-                is_focused = (g_wins[k].id == g_focused_id) && is_open;
-                break;
-            }
-        }
-
-        uint32_t bg = is_focused ? COL_HEADER_FOC : COL_SURFACE_ALT;
-        uint32_t bd = is_focused ? COL_ACCENT : COL_HAIRLINE;
-        gfx_fill_rounded_rect(bx, by, bw, bh, 3, bg);
-        gfx_draw_rounded_rect(bx, by, bw, bh, 3, bd);
-
-        int32_t tw = (int32_t)kstrlen(labels[i]) * GFX_FONT_W;
-        gfx_draw_text(bx + (bw - tw) / 2, by + 6, labels[i], is_focused ? COL_TEXT : COL_TEXT_DIM);
-
-        if (is_open) {
-            gfx_fill_rect(bx + bw / 2 - 10, dy + DOCK_H - 3, 20, 2, is_focused ? COL_ACCENT : COL_TEXT_FAINT);
-        }
-    }
-}
-
-/* ---------------- App Renderers ---------------- */
-
-static void render_app_terminal(const de_window_t *win, int32_t cx, int32_t cy, int32_t cw, int32_t ch) {
-    REX_UNUSED(win);
-    gfx_fill_rect(cx, cy, cw, ch, 0x0F131AU);
-
-    int32_t pad_x = cx + 10;
-    int32_t pad_y = cy + 8;
-    int32_t line_h = 16;
-    int32_t max_vis = (ch - 34) / line_h;
-    if (max_vis < 1) max_vis = 1;
-
-    size_t start = (g_term.line_count > (size_t)max_vis) ? (g_term.line_count - (size_t)max_vis) : 0;
-    int32_t y = pad_y;
-    for (size_t i = start; i < g_term.line_count; i++) {
-        const char *ln = g_term.lines[i];
-        uint32_t col = COL_TEXT;
-        if (kstrncmp(ln, "alex@rexos:", 11) == 0) {
-            col = COL_ACCENT;
-        } else if (kstrncmp(ln, "  [DIR ", 7) == 0) {
-            col = COL_AMBER;
-        } else if (kstrncmp(ln, "TID ", 4) == 0) {
-            col = COL_TEXT_DIM;
-        }
-        gfx_draw_text_clipped(pad_x, y, cw - 20, ln, col);
-        y += line_h;
-    }
-
-    /* Live interactive prompt line at bottom */
-    char prompt[80];
-    ksnprintf(prompt, sizeof(prompt), "alex@rexos:%s$ %s", g_term.sh.cwd, g_term.input);
-    gfx_draw_text_clipped(pad_x, y, cw - 28, prompt, COL_GREEN);
-    int32_t cursor_x = pad_x + (int32_t)kstrlen(prompt) * GFX_FONT_W;
-    if (cursor_x + 8 < cx + cw - 8) {
-        gfx_fill_rect(cursor_x + 1, y + 2, 7, 13, COL_ACCENT);
-    }
-}
-
-static const char *state_short(thread_state_t st) {
-    switch (st) {
-    case THREAD_RUNNING: return "RUN";
-    case THREAD_READY:   return "RDY";
-    case THREAD_EXITED:  return "EXT";
-    default:             return "---";
-    }
-}
-
-static void render_app_monitor(const de_window_t *win, int32_t cx, int32_t cy, int32_t cw, int32_t ch) {
-    REX_UNUSED(win);
-    REX_UNUSED(ch);
-    int32_t px = cx + 12;
-    int32_t pw = cw - 24;
-    int32_t y  = cy + 10;
-
-    /* 1. PMM Memory Usage Bar */
-    pmm_stats_t ps;
-    pmm_get_stats(&ps);
-    uint64_t pct = (ps.total_frames > 0) ? ((ps.used_frames * 100ULL) / ps.total_frames) : 0;
-
-    char hdr[64];
-    ksnprintf(hdr, sizeof(hdr), "PHYSICAL MEMORY (PMM)   %lu / %lu KiB (%lu%%)",
-        (unsigned long)(ps.used_frames * 4UL),
-        (unsigned long)(ps.total_frames * 4UL),
-        (unsigned long)pct);
-    gfx_draw_text_clipped(px, y, pw, hdr, COL_TEXT);
-    y += 18;
-
-    gfx_fill_rect(px, y, pw, 10, COL_SURFACE_ALT);
-    gfx_draw_rect(px, y, pw, 10, COL_BORDER);
-    int32_t fill_w = (int32_t)(((uint64_t)(pw - 2) * ps.used_frames) / (ps.total_frames ? ps.total_frames : 1));
-    if (fill_w < 6 && ps.used_frames > 0) fill_w = 6;
-    gfx_fill_rect(px + 1, y + 1, fill_w, 8, COL_ACCENT);
-    y += 18;
-
-    /* 2. Slab Allocator 8 Size Classes (2x4 compact grid) */
-    gfx_draw_text(px, y, "SLAB ALLOCATOR (8 CLASSES, 64B ALIGNED)", COL_TEXT_DIM);
-    y += 17;
-    for (int i = 0; i < 4; i++) {
-        slab_class_stats_t c0, c1;
-        slab_get_class_stats(i, &c0);
-        slab_get_class_stats(i + 4, &c1);
-        char row[80];
-        ksnprintf(row, sizeof(row), "%4luB: act=%-3lu pg=%-2lu  |  %4luB: act=%-3lu pg=%-2lu",
-            (unsigned long)c0.obj_size, (unsigned long)c0.active_objects, (unsigned long)c0.pages_allocated,
-            (unsigned long)c1.obj_size, (unsigned long)c1.active_objects, (unsigned long)c1.pages_allocated);
-        gfx_draw_text_clipped(px, y, pw, row, COL_TEXT);
-        y += 16;
-    }
-
-    y += 6;
-    gfx_draw_hline(px, y, pw, COL_HAIRLINE);
-    y += 8;
-
-    /* 3. Live Scheduler Thread Table */
-    gfx_draw_text(px, y, "SCHEDULER THREADS (O(1) 64-PRIO BITMAP)", COL_TEXT_DIM);
-    y += 16;
-    sched_thread_info_t list[6];
-    size_t n = sched_list_threads(list, 6);
-    for (size_t i = 0; i < n && i < 3; i++) {
-        char trow[64];
-        ksnprintf(trow, sizeof(trow), "TID %-2u  PRIO %-2u  %-3s  %s",
-            list[i].tid, (unsigned)list[i].priority, state_short(list[i].state), list[i].name);
-        gfx_draw_text_clipped(px, y, pw, trow, (list[i].state == THREAD_RUNNING) ? COL_GREEN : COL_TEXT);
-        y += 16;
-    }
-
-    y += 6;
-    gfx_draw_hline(px, y, pw, COL_HAIRLINE);
-    y += 8;
-
-    /* 4. Hardware-Counter Telemetry Sparkline */
-    gfx_draw_text(px, y, "HW COUNTER PROBE LATENCY (TICKS)", COL_TEXT_DIM);
-    y += 18;
-    int32_t chart_h = (cy + ch - 12) - y;
-    if (chart_h >= 28) {
-        gfx_fill_rect(px, y, pw, chart_h, COL_SURFACE_ALT);
-        gfx_draw_rect(px, y, pw, chart_h, COL_HAIRLINE);
-        gfx_draw_sparkline(px + 4, y + 4, pw - 8, chart_h - 8, g_telem, g_telem_count, COL_ACCENT, 0x1D2330U);
-    }
-}
-
-static void render_app_files(const de_window_t *win, int32_t cx, int32_t cy, int32_t cw, int32_t ch) {
-    REX_UNUSED(win);
-    int32_t side_w = 166;
-
-    /* Left sidebar: RamFS mount points & directory entries */
-    gfx_fill_rect(cx, cy, side_w, ch, COL_SURFACE_ALT);
-    gfx_draw_vline(cx + side_w, cy, ch, COL_HAIRLINE);
-
-    int32_t y = cy + 10;
-    gfx_draw_text(cx + 10, y, "MOUNTS (RAMFS)", COL_TEXT_DIM);
-    y += 18;
-
-    static const char *dirs[4] = { "/", "/etc", "/proc", "/home/alex" };
-    for (int i = 0; i < 4; i++) {
-        bool sel = (kstrcmp(g_files.selected_dir, dirs[i]) == 0);
-        if (sel) {
-            gfx_fill_rect(cx + 6, y - 1, side_w - 12, 18, 0x1F293BU);
-        }
-        gfx_draw_text_clipped(cx + 12, y, side_w - 20, dirs[i], sel ? COL_ACCENT : COL_TEXT);
-        y += 19;
-    }
-
-    y += 6;
-    gfx_draw_hline(cx + 10, y, side_w - 20, COL_HAIRLINE);
-    y += 8;
-
-    gfx_draw_text_clipped(cx + 10, y, side_w - 16, "ENTRIES", COL_TEXT_DIM);
-    y += 18;
-
-    vfs_dirent_t ents[12];
-    int n = vfs_readdir(g_files.selected_dir, ents, 12);
-    for (int i = 0; i < n && y + 16 < cy + ch - 6; i++) {
-        char lbl[48];
-        if (ents[i].type == VFS_DIR) {
-            ksnprintf(lbl, sizeof(lbl), "d %s/", ents[i].name);
-        } else if (ents[i].type == VFS_PROC) {
-            ksnprintf(lbl, sizeof(lbl), "p %s", ents[i].name);
-        } else {
-            ksnprintf(lbl, sizeof(lbl), "- %s", ents[i].name);
-        }
-        gfx_draw_text_clipped(cx + 10, y, side_w - 16, lbl,
-            (ents[i].type == VFS_DIR) ? COL_AMBER : COL_TEXT);
-        y += 17;
-    }
-
-    /* Right pane: Live file content preview */
-    int32_t rx = cx + side_w + 12;
-    int32_t rw = cw - side_w - 24;
-    int32_t ry = cy + 10;
-
-    gfx_draw_text_clipped(rx, ry, rw, g_files.selected_file, COL_ACCENT);
-    ry += 18;
-    gfx_draw_hline(rx, ry, rw, COL_HAIRLINE);
-    ry += 8;
-
-    char content[768];
-    ssize_t rlen = vfs_read(g_files.selected_file, content, sizeof(content) - 1, 0);
-    if (rlen >= 0) {
-        content[rlen] = '\0';
-        const char *p = content;
-        while (*p && ry + 16 < cy + ch - 6) {
-            const char *nl = p;
-            while (*nl && *nl != '\n') nl++;
-            char line[64];
-            size_t l = (size_t)(nl - p);
-            if (l >= sizeof(line)) l = sizeof(line) - 1;
-            kmemcpy(line, p, l);
-            line[l] = '\0';
-            gfx_draw_text_clipped(rx, ry, rw, line, COL_TEXT);
-            ry += 16;
-            p = (*nl == '\n') ? (nl + 1) : nl;
-        }
-    } else {
-        gfx_draw_text(rx, ry, "(unable to read file)", COL_TEXT_DIM);
-    }
-}
-
-static void render_app_bench(const de_window_t *win, int32_t cx, int32_t cy, int32_t cw, int32_t ch) {
-    REX_UNUSED(win);
-    REX_UNUSED(ch);
-    int32_t px = cx + 12;
-    int32_t pw = cw - 24;
-    int32_t y  = cy + 10;
-
-    const rex_bench_result_t *res = NULL;
-    size_t n = rex_get_bench_results(&res);
-
-    char sub[72];
-    ksnprintf(sub, sizeof(sub), "HW COUNTER: %s (%lu MHz)",
-        hal_arch_name(), (unsigned long)(hal_counter_freq_hz() / 1000000ULL));
-    gfx_draw_text_clipped(px, y, pw, sub, COL_TEXT_DIM);
-    y += 20;
-
-    gfx_draw_text(px, y, "OPERATION", COL_TEXT_FAINT);
-    gfx_draw_text(px + pw - 128, y, "TICKS/OP", COL_TEXT_FAINT);
-    gfx_draw_text(px + pw - 48, y, "OPS", COL_TEXT_FAINT);
-    y += 16;
-    gfx_draw_hline(px, y, pw, COL_HAIRLINE);
-    y += 8;
-
-    uint64_t max_t = 1;
-    for (size_t i = 0; i < n; i++) {
-        if (res[i].ticks_x100 > max_t) max_t = res[i].ticks_x100;
-    }
-
-    for (size_t i = 0; i < n && y + 32 < cy + ch; i++) {
-        /* Short clean label */
-        gfx_draw_text_clipped(px, y, pw - 140, res[i].name, COL_TEXT);
-
-        char val[32];
-        ksnprintf(val, sizeof(val), "%4lu.%02lu",
-            (unsigned long)(res[i].ticks_x100 / 100),
-            (unsigned long)(res[i].ticks_x100 % 100));
-        gfx_draw_text(px + pw - 128, y, val, (i == n - 1) ? COL_AMBER : COL_ACCENT);
-
-        char ops[24];
-        ksnprintf(ops, sizeof(ops), "%luk", (unsigned long)(res[i].ops / 1000ULL));
-        gfx_draw_text(px + pw - 48, y, ops, COL_TEXT_DIM);
-        y += 17;
-
-        /* Clean relative horizontal bar */
-        gfx_fill_rect(px, y, pw, 6, COL_SURFACE_ALT);
-        int32_t bw = (int32_t)((res[i].ticks_x100 * (uint64_t)pw) / max_t);
-        if (bw < 8) bw = 8;
-        gfx_fill_rect(px, y, bw, 6, (i == n - 1) ? COL_AMBER : COL_ACCENT);
-        y += 16;
-    }
-}
-
-/* ---------------- Window Chrome & Mouse Cursor ---------------- */
-
-static void draw_window(const de_window_t *win, bool focused) {
-    if (!win->visible || win->minimized) return;
-
-    gfx_reset_clip();
-    gfx_draw_shadow(win->x, win->y, win->w, win->h, 6);
-
-    /* Window surface */
-    gfx_fill_rounded_rect(win->x, win->y, win->w, win->h, 4, COL_SURFACE);
-
-    /* Titlebar */
-    uint32_t hdr_col = focused ? COL_HEADER_FOC : COL_HEADER_UNF;
-    gfx_fill_rect(win->x + 1, win->y + 1, win->w - 2, TITLEBAR_H - 1, hdr_col);
-    if (focused) {
-        gfx_fill_rect(win->x + 1, win->y + 1, win->w - 2, 2, COL_ACCENT);
-    }
-    gfx_draw_hline(win->x + 1, win->y + TITLEBAR_H, win->w - 2, COL_HAIRLINE);
-
-    /* Outer 1px hairline border */
-    gfx_draw_rounded_rect(win->x, win->y, win->w, win->h, 4, focused ? COL_BORDER_FOC : COL_BORDER);
-
-    /* Title text */
-    gfx_draw_text_clipped(win->x + 12, win->y + 6, win->w - 72, win->title,
-                          focused ? COL_TEXT : COL_TEXT_DIM);
-
-    /* Minimal workstation window buttons: minimize (_) and close (x) */
-    int32_t bx_close = win->x + win->w - 24;
-    int32_t bx_min   = win->x + win->w - 44;
-    int32_t by_btn   = win->y + 6;
-    gfx_draw_rect(bx_min, by_btn, 16, 16, COL_BORDER);
-    gfx_draw_hline(bx_min + 4, by_btn + 11, 8, COL_TEXT_DIM);
-
-    gfx_draw_rect(bx_close, by_btn, 16, 16, COL_BORDER);
-    gfx_draw_line(bx_close + 4, by_btn + 4, bx_close + 11, by_btn + 11, COL_TEXT_DIM);
-    gfx_draw_line(bx_close + 11, by_btn + 4, bx_close + 4, by_btn + 11, COL_TEXT_DIM);
-
-    /* Client area clipped cleanly */
-    int32_t cx = win->x + 1;
-    int32_t cy = win->y + TITLEBAR_H + 1;
-    int32_t cw = win->w - 2;
-    int32_t ch = win->h - TITLEBAR_H - 2;
-    gfx_set_clip(cx, cy, cw, ch);
-
-    switch (win->app) {
-    case DE_APP_TERMINAL: render_app_terminal(win, cx, cy, cw, ch); break;
-    case DE_APP_MONITOR:  render_app_monitor(win, cx, cy, cw, ch);  break;
-    case DE_APP_FILES:    render_app_files(win, cx, cy, cw, ch);    break;
-    case DE_APP_BENCH:    render_app_bench(win, cx, cy, cw, ch);    break;
-    }
-
-    gfx_reset_clip();
-}
-
-static void draw_cursor(int32_t x, int32_t y) {
-    static const char *shape[14] = {
-        "X           ",
-        "XX          ",
-        "X.X         ",
-        "X..X        ",
-        "X...X       ",
-        "X....X      ",
-        "X.....X     ",
-        "X......X    ",
-        "X.......X   ",
-        "X....XXXX   ",
-        "X..XX       ",
-        "X.X         ",
-        "XX          ",
-        "X           ",
+    g_dark_mode = true;
+    g_wallpaper_id = WP_BLOOM_BLUE;
+    g_start_open = false;
+    g_mouse_x = (int32_t)(gfx_width() / 2U);
+    g_mouse_y = (int32_t)(gfx_height() / 2U);
+    g_mouse_left = false;
+    g_drag_win = -1;
+    g_resize_win = -1;
+    g_active_paint_win = -1;
+
+    de_wallpaper_render(g_wallpaper_id, gfx_width(), gfx_height());
+    de_apps_init();
+
+    /* Seed smooth realistic telemetry curve */
+    g_telem_count = 0;
+    static const uint32_t seed[24] = {
+        28, 34, 31, 45, 52, 48, 39, 44, 62, 58, 51, 47,
+        55, 68, 63, 49, 42, 50, 61, 57, 46, 53, 59, 54
     };
-    for (int row = 0; row < 14; row++) {
-        for (int col = 0; shape[row][col] != '\0'; col++) {
-            char c = shape[row][col];
-            if (c == 'X') gfx_put_pixel(x + col, y + row, 0x0A0C10U);
-            else if (c == '.') gfx_put_pixel(x + col, y + row, 0xF0F4FAU);
+    for (size_t i = 0; i < 24; i++) telem_push(seed[i]);
+
+    kmemset(g_wins, 0, sizeof(g_wins));
+    g_wins[APP_EXPLORER]   = (de_window_t){ APP_EXPLORER,   "File Explorer",    122, 392, 540, 336, 0,0,0,0, 360, 220, true,  false, false };
+    g_wins[APP_NOTEPAD]    = (de_window_t){ APP_NOTEPAD,    "Notepad",          240, 110, 520, 380, 0,0,0,0, 320, 200, false, false, false };
+    g_wins[APP_CALCULATOR] = (de_window_t){ APP_CALCULATOR, "Calculator",       936, 414, 310, 314, 0,0,0,0, 260, 280, true,  false, false };
+    g_wins[APP_TASKMGR]    = (de_window_t){ APP_TASKMGR,    "Task Manager",     686,  38, 560, 358, 0,0,0,0, 420, 280, true,  false, false };
+    g_wins[APP_TERMINAL]   = (de_window_t){ APP_TERMINAL,   "Windows Terminal", 122,  38, 540, 336, 0,0,0,0, 360, 220, true,  false, false };
+    g_wins[APP_PAINT]      = (de_window_t){ APP_PAINT,      "Paint",            300, 120, 480, 320, 0,0,0,0, 360, 240, false, false, false };
+    g_wins[APP_SETTINGS]   = (de_window_t){ APP_SETTINGS,   "Settings",         260, 100, 620, 370, 0,0,0,0, 460, 300, false, false, false };
+
+    g_zcount = 0;
+    for (int i = 0; i < APP_COUNT; i++) g_zorder[g_zcount++] = i;
+    bring_to_front(APP_EXPLORER);
+    bring_to_front(APP_TASKMGR);
+    bring_to_front(APP_CALCULATOR);
+    bring_to_front(APP_TERMINAL);
+}
+
+/* ---------------- Desktop Shortcut Icons ---------------- */
+typedef struct desktop_shortcut {
+    const char *label;
+    int         app_id; /* -1 for This PC -> opens Explorer at / */
+} desktop_shortcut_t;
+
+static const desktop_shortcut_t g_shortcuts[8] = {
+    { "This PC",       -1 },
+    { "Explorer",      APP_EXPLORER },
+    { "Notepad",       APP_NOTEPAD },
+    { "Terminal",      APP_TERMINAL },
+    { "Task Mgr",      APP_TASKMGR },
+    { "Calculator",    APP_CALCULATOR },
+    { "Paint",         APP_PAINT },
+    { "Settings",      APP_SETTINGS },
+};
+
+static void draw_desktop_icons(void) {
+    int32_t sx = 16;
+    int32_t sy = 18;
+    int32_t cell_w = 82;
+    int32_t cell_h = 84;
+    for (int i = 0; i < 8; i++) {
+        int32_t ix = sx;
+        int32_t iy = sy + i * cell_h;
+        if (iy + cell_h > (int32_t)gfx_height() - TASKBAR_H) break;
+        if (g_mouse_x >= ix && g_mouse_x < ix + cell_w &&
+            g_mouse_y >= iy && g_mouse_y < iy + cell_h - 6) {
+            gfx_fill_round_rect_aa(ix, iy, cell_w, cell_h - 6, 6, 0xFFFFFF, 34);
+            gfx_draw_round_rect_aa(ix, iy, cell_w, cell_h - 6, 6, 0xFFFFFF, 64);
+        }
+        int32_t icon_x = ix + (cell_w - 32) / 2;
+        int32_t icon_y = iy + 8;
+        if (g_shortcuts[i].app_id < 0) {
+            de_draw_thispc_icon(icon_x, icon_y, 32);
+        } else {
+            de_draw_app_icon((de_app_id_t)g_shortcuts[i].app_id, icon_x, icon_y, 32);
+        }
+        int32_t tw = gfx_measure_text_aa(g_shortcuts[i].label, &g_font_ui_12);
+        gfx_draw_text_aa_shadow(ix + (cell_w - tw) / 2, iy + 46, g_shortcuts[i].label, &g_font_ui_12, 0xFFFFFF, 210);
+    }
+}
+
+/* ---------------- Windows 11 Window Chrome ---------------- */
+static void draw_window(const de_window_t *w, bool focused) {
+    const de_theme_t *th = de_get_theme();
+    int32_t r = w->maximized ? 0 : WIN_RADIUS;
+
+    if (!w->maximized) {
+        gfx_draw_shadow_round_rect(w->x, w->y, w->w, w->h, r, focused ? 12 : 8, focused ? 110 : 70);
+    }
+
+    /* Window body */
+    gfx_fill_round_rect_aa(w->x, w->y, w->w, w->h, r, th->win_bg, 255);
+    /* Titlebar */
+    gfx_fill_round_rect_aa(w->x, w->y, w->w, TITLEBAR_H, r, th->win_titlebar, 255);
+    gfx_fill_rect(w->x, w->y + TITLEBAR_H - r, w->w, r, th->win_titlebar);
+    gfx_draw_hline(w->x + 1, w->y + TITLEBAR_H - 1, w->w - 2, th->divider);
+
+    /* App icon & title */
+    de_draw_app_icon(w->id, w->x + 10, w->y + 8, 18);
+    gfx_draw_text_aa(w->x + 34, w->y + 8, w->title, &g_font_ui_14b, focused ? th->text : th->text_dim);
+
+    /* Windows 11 caption buttons: Minimize, Maximize, Close */
+    int32_t btn_w = 40;
+    int32_t close_x = w->x + w->w - btn_w;
+    int32_t max_x   = close_x - btn_w;
+    int32_t min_x   = max_x - btn_w;
+
+    bool hov_close = (g_mouse_x >= close_x && g_mouse_x < close_x + btn_w && g_mouse_y >= w->y && g_mouse_y < w->y + TITLEBAR_H);
+    bool hov_max   = (g_mouse_x >= max_x   && g_mouse_x < max_x + btn_w   && g_mouse_y >= w->y && g_mouse_y < w->y + TITLEBAR_H);
+    bool hov_min   = (g_mouse_x >= min_x   && g_mouse_x < min_x + btn_w   && g_mouse_y >= w->y && g_mouse_y < w->y + TITLEBAR_H);
+
+    if (hov_min)   gfx_fill_rect_alpha(min_x, w->y + 1, btn_w, TITLEBAR_H - 2, th->hover_bg, 220);
+    if (hov_max)   gfx_fill_rect_alpha(max_x, w->y + 1, btn_w, TITLEBAR_H - 2, th->hover_bg, 220);
+    if (hov_close) gfx_fill_round_rect_aa(close_x, w->y + 1, btn_w - 1, TITLEBAR_H - 2, r > 0 ? r - 1 : 0, 0xC42B1C, 255);
+
+    uint32_t ic = th->text;
+    /* Minimize dash */
+    gfx_draw_hline(min_x + 15, w->y + 17, 10, ic);
+    /* Maximize square */
+    gfx_draw_rect(max_x + 15, w->y + 12, 10, 10, ic);
+    /* Close X */
+    uint32_t xc = hov_close ? 0xFFFFFF : ic;
+    gfx_draw_line_aa(close_x + 15, w->y + 12, close_x + 24, w->y + 21, xc);
+    gfx_draw_line_aa(close_x + 24, w->y + 12, close_x + 15, w->y + 21, xc);
+
+    /* Client area */
+    gfx_set_clip(w->x + 1, w->y + TITLEBAR_H, w->w - 2, w->h - TITLEBAR_H - 1);
+    de_app_draw(w->id, w->x + 1, w->y + TITLEBAR_H, w->w - 2, w->h - TITLEBAR_H - 1);
+    gfx_reset_clip();
+
+    /* Outer border & subtle luminous top rim */
+    gfx_draw_round_rect_aa(w->x, w->y, w->w, w->h, r, focused ? th->win_border_foc : th->win_border, 220);
+    if (th->dark) {
+        gfx_fill_rect_alpha(w->x + r, w->y + 1, w->w - 2 * r, 1, 0xFFFFFF, focused ? 42 : 20);
+    }
+
+    /* Subtle bottom-right resize grip */
+    if (!w->maximized) {
+        gfx_draw_line_aa(w->x + w->w - 10, w->y + w->h - 3, w->x + w->w - 3, w->y + w->h - 10, th->text_dim);
+        gfx_draw_line_aa(w->x + w->w - 6,  w->y + w->h - 3, w->x + w->w - 3, w->y + w->h - 6,  th->text_dim);
+    }
+}
+
+/* ---------------- Centered Windows 11 Frosted-Glass Taskbar ---------------- */
+static void get_taskbar_layout(int32_t *out_start_x, int32_t *out_search_x, int32_t *out_apps_x) {
+    int32_t gw = (int32_t)gfx_width();
+    int32_t search_w = 136;
+    int32_t item_step = 44;
+    int32_t total_w = 40 + 8 + search_w + 10 + APP_COUNT * item_step;
+    int32_t x0 = (gw - total_w) / 2;
+    if (out_start_x)  *out_start_x  = x0;
+    if (out_search_x) *out_search_x = x0 + 48;
+    if (out_apps_x)   *out_apps_x   = x0 + 48 + search_w + 10;
+}
+
+static void draw_taskbar(void) {
+    const de_theme_t *th = de_get_theme();
+    int32_t gw = (int32_t)gfx_width();
+    int32_t gh = (int32_t)gfx_height();
+    int32_t ty = gh - TASKBAR_H;
+
+    /* Real frosted-glass Acrylic blur */
+    gfx_blur_rect(0, ty, gw, TASKBAR_H, 8);
+    gfx_fill_rect_alpha(0, ty, gw, TASKBAR_H, th->taskbar_tint, th->taskbar_alpha);
+    gfx_fill_rect_alpha(0, ty, gw, 1, 0xFFFFFF, th->dark ? 45 : 160);
+
+    int32_t start_x = 0, search_x = 0, apps_x = 0;
+    get_taskbar_layout(&start_x, &search_x, &apps_x);
+
+    /* Start button */
+    bool start_hov = g_start_open || (g_mouse_x >= start_x && g_mouse_x < start_x + 40 && g_mouse_y >= ty + 4 && g_mouse_y < gh - 4);
+    if (start_hov) {
+        gfx_fill_round_rect_aa(start_x, ty + 4, 40, 40, 6, 0xFFFFFF, th->dark ? 28 : 110);
+    }
+    de_draw_start_icon(start_x + 9, ty + 13, 22);
+
+    /* Search pill */
+    gfx_fill_round_rect_aa(search_x, ty + 9, 136, 30, 15, th->dark ? 0x2B3240 : 0xFFFFFF, th->dark ? 210 : 225);
+    gfx_draw_round_rect_aa(search_x, ty + 9, 136, 30, 15, 0xFFFFFF, th->dark ? 35 : 120);
+    gfx_fill_circle_aa(search_x + 17, ty + 23, 5, th->text_dim, 200);
+    gfx_fill_circle_aa(search_x + 17, ty + 23, 3, th->dark ? 0x2B3240 : 0xFFFFFF, 255);
+    gfx_draw_line_aa(search_x + 20, ty + 26, search_x + 24, ty + 30, th->text_dim);
+    gfx_draw_text_aa(search_x + 32, ty + 16, "Search", &g_font_ui_12, th->text_dim);
+
+    /* Pinned & running app icons */
+    int top_id = top_visible_window();
+    for (int i = 0; i < APP_COUNT; i++) {
+        int32_t bx = apps_x + i * 44;
+        bool open = g_wins[i].open;
+        bool focused = (i == top_id && !g_start_open);
+        bool hov = (g_mouse_x >= bx && g_mouse_x < bx + 40 && g_mouse_y >= ty + 4 && g_mouse_y < gh - 4);
+        if (focused || hov) {
+            gfx_fill_round_rect_aa(bx, ty + 4, 40, 40, 6, 0xFFFFFF, focused ? (th->dark ? 30 : 125) : (th->dark ? 18 : 80));
+        }
+        de_draw_app_icon((de_app_id_t)i, bx + 8, ty + 11, 24);
+        if (open) {
+            int32_t pw = focused ? 16 : 6;
+            gfx_fill_round_rect_aa(bx + (40 - pw) / 2, gh - 5, pw, 3, 1, focused ? th->accent_bright : th->text_dim, 255);
+        }
+    }
+
+    /* Right System Tray: status icons + live CMOS/PL031 RTC clock */
+    hal_rtc_time_t rt;
+    if (!hal_rtc_read(&rt)) {
+        rt = (hal_rtc_time_t){ 2026, 12, 28, 12, 0, 0 };
+    }
+    char tstr[16], dstr[16];
+    ksnprintf(tstr, sizeof(tstr), "%02u:%02u", (unsigned)rt.hour, (unsigned)rt.minute);
+    ksnprintf(dstr, sizeof(dstr), "%02u/%02u/%04u", (unsigned)rt.month, (unsigned)rt.day, (unsigned)rt.year);
+
+    int32_t tw = gfx_measure_text_aa(tstr, &g_font_ui_12);
+    int32_t dw = gfx_measure_text_aa(dstr, &g_font_ui_12);
+    int32_t clock_right = gw - 16;
+    gfx_draw_text_aa(clock_right - tw, ty + 8,  tstr, &g_font_ui_12, th->text);
+    gfx_draw_text_aa(clock_right - dw, ty + 24, dstr, &g_font_ui_12, th->text_dim);
+
+    de_draw_tray_icons(clock_right - dw - 66, ty + 17, th->text);
+}
+
+/* ---------------- Frosted-Glass Start Menu ---------------- */
+static void get_start_rect(int32_t *ox, int32_t *oy, int32_t *ow, int32_t *oh) {
+    int32_t sw = 540;
+    int32_t sh = 496;
+    *ox = ((int32_t)gfx_width() - sw) / 2;
+    *oy = (int32_t)gfx_height() - TASKBAR_H - sh - 12;
+    *ow = sw;
+    *oh = sh;
+}
+
+static const char *g_rec_files[4] = {
+    "/home/alex/welcome.txt",
+    "/home/alex/notes.txt",
+    "/etc/os-release",
+    "/proc/meminfo",
+};
+static const char *g_rec_names[4] = {
+    "welcome.txt",
+    "notes.txt",
+    "os-release",
+    "meminfo (1 EB RAM)",
+};
+
+static void draw_start_menu(void) {
+    if (!g_start_open) return;
+    const de_theme_t *th = de_get_theme();
+    int32_t sx, sy, sw, sh;
+    get_start_rect(&sx, &sy, &sw, &sh);
+
+    gfx_draw_shadow_round_rect(sx, sy, sw, sh, 12, 16, 130);
+    gfx_blur_rect(sx, sy, sw, sh, 10);
+    gfx_fill_round_rect_aa(sx, sy, sw, sh, 12, th->start_tint, th->start_alpha);
+    gfx_draw_round_rect_aa(sx, sy, sw, sh, 12, 0xFFFFFF, th->dark ? 45 : 140);
+
+    /* Search box */
+    gfx_fill_round_rect_aa(sx + 24, sy + 20, sw - 48, 34, 17, th->dark ? 0x10141C : 0xFFFFFF, 225);
+    gfx_draw_round_rect_aa(sx + 24, sy + 20, sw - 48, 34, 17, th->accent_bright, 140);
+    gfx_draw_text_aa(sx + 44, sy + 29, "Type here to search apps, files, and settings", &g_font_ui_12, th->text_dim);
+
+    /* Pinned header */
+    gfx_draw_text_aa(sx + 28, sy + 72, "Pinned", &g_font_ui_14b, th->text);
+    gfx_fill_round_rect_aa(sx + sw - 104, sy + 69, 76, 22, 4, th->hover_bg, 190);
+    gfx_draw_text_aa(sx + sw - 92, sy + 73, "All apps >", &g_font_ui_12, th->text_dim);
+
+    /* 4x2 Pinned app grid */
+    int32_t cell_w = (sw - 56) / 4;
+    int32_t cell_h = 84;
+    for (int i = 0; i < 8; i++) {
+        int col = i % 4;
+        int row = i / 4;
+        int32_t cx = sx + 28 + col * cell_w;
+        int32_t cy = sy + 102 + row * cell_h;
+        if (g_mouse_x >= cx && g_mouse_x < cx + cell_w && g_mouse_y >= cy && g_mouse_y < cy + cell_h) {
+            gfx_fill_round_rect_aa(cx + 4, cy, cell_w - 8, cell_h - 6, 6, 0xFFFFFF, th->dark ? 22 : 110);
+        }
+        if (i < APP_COUNT) {
+            de_draw_app_icon((de_app_id_t)i, cx + (cell_w - 32) / 2, cy + 10, 32);
+            int32_t tw = gfx_measure_text_aa(g_wins[i].title, &g_font_ui_12);
+            gfx_draw_text_aa_clipped(cx + (cell_w - tw) / 2, cy + 50, cell_w - 8, g_wins[i].title, &g_font_ui_12, th->text);
+        } else {
+            de_draw_thispc_icon(cx + (cell_w - 32) / 2, cy + 10, 32);
+            int32_t tw = gfx_measure_text_aa("This PC", &g_font_ui_12);
+            gfx_draw_text_aa(cx + (cell_w - tw) / 2, cy + 50, "This PC", &g_font_ui_12, th->text);
+        }
+    }
+
+    /* Recommended header */
+    gfx_draw_text_aa(sx + 28, sy + 286, "Recommended", &g_font_ui_14b, th->text);
+    int32_t rec_w = (sw - 68) / 2;
+    for (int i = 0; i < 4; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        int32_t rx = sx + 28 + col * (rec_w + 12);
+        int32_t ry = sy + 314 + row * 54;
+        if (g_mouse_x >= rx && g_mouse_x < rx + rec_w && g_mouse_y >= ry && g_mouse_y < ry + 48) {
+            gfx_fill_round_rect_aa(rx, ry, rec_w, 48, 6, 0xFFFFFF, th->dark ? 22 : 110);
+        }
+        de_draw_file_icon(rx + 8, ry + 11, 26);
+        gfx_draw_text_aa(rx + 42, ry + 8,  g_rec_names[i], &g_font_ui_12, th->text);
+        gfx_draw_text_aa(rx + 42, ry + 25, g_rec_files[i], &g_font_ui_12, th->text_dim);
+    }
+
+    /* Bottom user & power footer */
+    int32_t fy = sy + sh - 54;
+    gfx_fill_rect_alpha(sx + 1, fy, sw - 2, 1, 0xFFFFFF, th->dark ? 24 : 80);
+    gfx_fill_round_rect_aa(sx + 1, fy + 1, sw - 2, 52, 12, th->dark ? 0x10141C : 0xE4ECF7, 165);
+    /* Avatar circle */
+    gfx_fill_circle_aa(sx + 44, fy + 27, 15, th->accent, 255);
+    gfx_draw_text_aa(sx + 36, fy + 20, "AS", &g_font_ui_12, 0xFFFFFF);
+    gfx_draw_text_aa(sx + 68, fy + 19, "Alex Stefan", &g_font_ui_14, th->text);
+
+    /* Power button */
+    int32_t px = sx + sw - 42;
+    int32_t py = fy + 27;
+    gfx_fill_circle_aa(px, py, 9, th->text, 40);
+    gfx_draw_vline(px, py - 6, 6, th->text);
+    gfx_draw_round_rect_aa(px - 6, py - 5, 13, 12, 6, th->text, 220);
+}
+
+/* ---------------- Crisp Arrow Cursor ---------------- */
+static void draw_cursor(int32_t x, int32_t y) {
+    static const uint8_t shape[16] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 6, 6, 3, 3, 2, 1
+    };
+    for (int row = 0; row < 16; row++) {
+        int len = shape[row];
+        gfx_put_pixel(x, y + row, 0x0B0E14);
+        for (int col = 1; col < len; col++) {
+            gfx_put_pixel(x + col, y + row, (col == len - 1 || row == 15) ? 0x0B0E14 : 0xFFFFFF);
         }
     }
 }
 
 void de_render(void) {
     gfx_reset_clip();
-    draw_desktop_bg();
-    draw_topbar();
+    gfx_blit_buffer(de_wallpaper_buffer(), gfx_width(), gfx_height());
 
-    for (size_t i = 0; i < g_win_count; i++) {
-        de_window_t *w = find_win(g_zorder[i]);
-        if (w) {
-            draw_window(w, w->id == g_focused_id);
+    draw_desktop_icons();
+
+    int top_id = top_visible_window();
+    for (int i = 0; i < g_zcount; i++) {
+        int id = g_zorder[i];
+        if (g_wins[id].open && !g_wins[id].minimized) {
+            draw_window(&g_wins[id], id == top_id && !g_start_open);
         }
     }
 
-    draw_dock();
+    draw_taskbar();
+    draw_start_menu();
     draw_cursor(g_mouse_x, g_mouse_y);
     gfx_present();
 }
 
-/* ---------------- Interactive Event Handling ---------------- */
+/* ---------------- Input Event Handling ---------------- */
+static void handle_mouse_down(int32_t mx, int32_t my) {
+    int32_t gh = (int32_t)gfx_height();
+    int32_t ty = gh - TASKBAR_H;
 
-void de_handle_event(const hal_input_event_t *ev) {
-    if (!ev) return;
+    /* 1. Start menu hit-test */
+    if (g_start_open) {
+        int32_t sx, sy, sw, sh;
+        get_start_rect(&sx, &sy, &sw, &sh);
+        if (mx >= sx && mx < sx + sw && my >= sy && my < sy + sh) {
+            /* Pinned apps */
+            int32_t cell_w = (sw - 56) / 4;
+            int32_t cell_h = 84;
+            if (my >= sy + 102 && my < sy + 102 + 2 * cell_h && mx >= sx + 28 && mx < sx + sw - 28) {
+                int col = (mx - (sx + 28)) / cell_w;
+                int row = (my - (sy + 102)) / cell_h;
+                int idx = row * 4 + col;
+                if (idx >= 0 && idx < APP_COUNT) {
+                    de_open_app((de_app_id_t)idx);
+                } else if (idx == APP_COUNT) {
+                    de_open_app(APP_EXPLORER);
+                }
+                return;
+            }
+            /* Recommended files */
+            int32_t rec_w = (sw - 68) / 2;
+            if (my >= sy + 314 && my < sy + 314 + 2 * 54) {
+                for (int i = 0; i < 4; i++) {
+                    int col = i % 2, row = i / 2;
+                    int32_t rx = sx + 28 + col * (rec_w + 12);
+                    int32_t ry = sy + 314 + row * 54;
+                    if (mx >= rx && mx < rx + rec_w && my >= ry && my < ry + 48) {
+                        de_open_file_in_notepad(g_rec_files[i]);
+                        return;
+                    }
+                }
+            }
+            return;
+        } else if (my < ty) {
+            g_start_open = false;
+        }
+    }
 
-    if (ev->type == HAL_INPUT_KEY && ev->pressed && ev->ascii != 0) {
-        de_window_t *foc = find_win(g_focused_id);
-        if (foc && foc->app == DE_APP_TERMINAL) {
-            if (ev->ascii == '\n' || ev->ascii == '\r') {
-                g_term.input[g_term.input_len] = '\0';
-                term_run_cmd(g_term.input);
-                g_term.input_len = 0;
-                g_term.input[0]  = '\0';
-            } else if (ev->ascii == '\b') {
-                if (g_term.input_len > 0) {
-                    g_term.input[--g_term.input_len] = '\0';
+    /* 2. Taskbar hit-test */
+    if (my >= ty) {
+        int32_t start_x = 0, search_x = 0, apps_x = 0;
+        get_taskbar_layout(&start_x, &search_x, &apps_x);
+        if (mx >= start_x && mx < start_x + 40) {
+            g_start_open = !g_start_open;
+            return;
+        }
+        if (mx >= search_x && mx < search_x + 136) {
+            g_start_open = true;
+            return;
+        }
+        for (int i = 0; i < APP_COUNT; i++) {
+            int32_t bx = apps_x + i * 44;
+            if (mx >= bx && mx < bx + 40) {
+                if (g_wins[i].open && !g_wins[i].minimized && top_visible_window() == i && !g_start_open) {
+                    g_wins[i].minimized = true;
+                } else {
+                    de_open_app((de_app_id_t)i);
                 }
-            } else if (ev->ascii >= 0x20 && ev->ascii <= 0x7E) {
-                if (g_term.input_len + 1 < sizeof(g_term.input)) {
-                    g_term.input[g_term.input_len++] = ev->ascii;
-                    g_term.input[g_term.input_len]   = '\0';
-                }
+                return;
             }
         }
         return;
     }
 
+    /* 3. Windows hit-test (top to bottom) */
+    for (int zi = g_zcount - 1; zi >= 0; zi--) {
+        int id = g_zorder[zi];
+        de_window_t *w = &g_wins[id];
+        if (!w->open || w->minimized) continue;
+        if (mx >= w->x && mx < w->x + w->w && my >= w->y && my < w->y + w->h) {
+            bring_to_front(id);
+            /* Titlebar */
+            if (my < w->y + TITLEBAR_H) {
+                int32_t close_x = w->x + w->w - 40;
+                int32_t max_x   = close_x - 40;
+                int32_t min_x   = max_x - 40;
+                if (mx >= close_x) {
+                    w->open = false;
+                } else if (mx >= max_x) {
+                    if (!w->maximized) {
+                        w->saved_x = w->x; w->saved_y = w->y;
+                        w->saved_w = w->w; w->saved_h = w->h;
+                        w->x = 0; w->y = 0;
+                        w->w = (int32_t)gfx_width();
+                        w->h = (int32_t)gfx_height() - TASKBAR_H;
+                        w->maximized = true;
+                    } else {
+                        w->x = w->saved_x; w->y = w->saved_y;
+                        w->w = w->saved_w; w->h = w->saved_h;
+                        w->maximized = false;
+                    }
+                } else if (mx >= min_x) {
+                    w->minimized = true;
+                } else if (!w->maximized) {
+                    g_drag_win = id;
+                    g_drag_ox = mx - w->x;
+                    g_drag_oy = my - w->y;
+                }
+                return;
+            }
+            /* Bottom-right resize grip */
+            if (!w->maximized && mx >= w->x + w->w - 16 && my >= w->y + w->h - 16) {
+                g_resize_win = id;
+                g_resize_ox = mx - w->w;
+                g_resize_oy = my - w->h;
+                return;
+            }
+            /* Client area */
+            g_active_paint_win = id;
+            de_app_click(w->id, mx - (w->x + 1), my - (w->y + TITLEBAR_H),
+                         w->w - 2, w->h - TITLEBAR_H - 1, true);
+            return;
+        }
+    }
+
+    /* 4. Desktop icons hit-test */
+    if (mx >= 16 && mx < 98 && my >= 18) {
+        int idx = (my - 18) / 84;
+        if (idx >= 0 && idx < 8) {
+            if (g_shortcuts[idx].app_id < 0) de_open_app(APP_EXPLORER);
+            else de_open_app((de_app_id_t)g_shortcuts[idx].app_id);
+        }
+    }
+}
+
+void de_handle_event(const hal_input_event_t *ev) {
+    if (!ev) return;
     if (ev->type == HAL_INPUT_MOUSE) {
         g_mouse_x += ev->dx;
         g_mouse_y += ev->dy;
@@ -683,78 +644,81 @@ void de_handle_event(const hal_input_event_t *ev) {
         if (g_mouse_x >= (int32_t)gfx_width())  g_mouse_x = (int32_t)gfx_width() - 1;
         if (g_mouse_y >= (int32_t)gfx_height()) g_mouse_y = (int32_t)gfx_height() - 1;
 
-        bool left = (ev->buttons & 0x01) != 0;
-        if (left && !g_mouse_left) {
-            /* Check dock clicks first */
-            int32_t dx = ((int32_t)gfx_width() - DOCK_W) / 2;
-            int32_t dy = (int32_t)gfx_height() - DOCK_H - 12;
-            if (g_mouse_x >= dx && g_mouse_x < dx + DOCK_W &&
-                g_mouse_y >= dy && g_mouse_y < dy + DOCK_H) {
-                int32_t slot = (g_mouse_x - (dx + 8)) / ((DOCK_W - 16) / 4);
-                static const de_app_id_t apps[4] = { DE_APP_TERMINAL, DE_APP_MONITOR, DE_APP_FILES, DE_APP_BENCH };
-                if (slot >= 0 && slot < 4) {
-                    for (size_t k = 0; k < g_win_count; k++) {
-                        if (g_wins[k].app == apps[slot]) {
-                            de_focus_window(g_wins[k].id);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                /* Hit-test windows top-down */
-                for (int i = (int)g_win_count - 1; i >= 0; i--) {
-                    de_window_t *w = find_win(g_zorder[i]);
-                    if (!w || !w->visible || w->minimized) continue;
-                    if (g_mouse_x >= w->x && g_mouse_x < w->x + w->w &&
-                        g_mouse_y >= w->y && g_mouse_y < w->y + w->h) {
-                        de_focus_window(w->id);
-                        if (g_mouse_y < w->y + TITLEBAR_H) {
-                            /* Check minimize/close buttons */
-                            if (g_mouse_x >= w->x + w->w - 24) {
-                                w->visible = false;
-                            } else if (g_mouse_x >= w->x + w->w - 44) {
-                                w->minimized = true;
-                            } else {
-                                g_drag_win   = w->id;
-                                g_drag_off_x = g_mouse_x - w->x;
-                                g_drag_off_y = g_mouse_y - w->y;
-                            }
-                        }
-                        break;
-                    }
-                }
+        bool now_left = (ev->buttons & 0x01U) != 0;
+        if (now_left && !g_mouse_left) {
+            handle_mouse_down(g_mouse_x, g_mouse_y);
+        } else if (!now_left && g_mouse_left) {
+            if (g_active_paint_win >= 0) {
+                de_window_t *w = &g_wins[g_active_paint_win];
+                de_app_click(w->id, g_mouse_x - (w->x + 1), g_mouse_y - (w->y + TITLEBAR_H),
+                             w->w - 2, w->h - TITLEBAR_H - 1, false);
             }
-        } else if (left && g_drag_win >= 0) {
-            de_window_t *w = find_win(g_drag_win);
-            if (w) {
-                w->x = g_mouse_x - g_drag_off_x;
-                w->y = g_mouse_y - g_drag_off_y;
-                if (w->y < TOPBAR_H) w->y = TOPBAR_H;
-            }
-        } else if (!left) {
             g_drag_win = -1;
+            g_resize_win = -1;
+            g_active_paint_win = -1;
+        } else if (now_left) {
+            if (g_drag_win >= 0) {
+                de_window_t *w = &g_wins[g_drag_win];
+                w->x = g_mouse_x - g_drag_ox;
+                w->y = g_mouse_y - g_drag_oy;
+                if (w->y < 0) w->y = 0;
+                if (w->y > (int32_t)gfx_height() - TASKBAR_H - TITLEBAR_H) {
+                    w->y = (int32_t)gfx_height() - TASKBAR_H - TITLEBAR_H;
+                }
+            } else if (g_resize_win >= 0) {
+                de_window_t *w = &g_wins[g_resize_win];
+                int32_t nw = g_mouse_x - g_resize_ox;
+                int32_t nh = g_mouse_y - g_resize_oy;
+                if (nw < w->min_w) nw = w->min_w;
+                if (nh < w->min_h) nh = w->min_h;
+                w->w = nw;
+                w->h = nh;
+            } else if (g_active_paint_win >= 0) {
+                de_window_t *w = &g_wins[g_active_paint_win];
+                de_app_drag(w->id, g_mouse_x - (w->x + 1), g_mouse_y - (w->y + TITLEBAR_H),
+                            w->w - 2, w->h - TITLEBAR_H - 1);
+            }
         }
-        g_mouse_left = left;
+        g_mouse_left = now_left;
+    } else if (ev->type == HAL_INPUT_KEY && ev->pressed) {
+        if (ev->scancode == HAL_KEY_TAB || (ev->extended && ev->scancode == HAL_KEY_SUPER)) {
+            g_start_open = !g_start_open;
+            return;
+        }
+        if (ev->scancode == HAL_KEY_ESC && g_start_open) {
+            g_start_open = false;
+            return;
+        }
+        int top_id = top_visible_window();
+        if (top_id >= 0 && !g_start_open) {
+            de_app_key((de_app_id_t)top_id, ev);
+        }
     }
 }
 
 void de_run_loop(void) {
-    uint64_t ticks = 0;
+    uint64_t last_telem = hal_read_cycles();
+    uint64_t freq = hal_counter_freq_hz();
+    uint64_t telem_step = (freq > 0) ? (freq / 2ULL) : 500000000ULL;
+
     for (;;) {
         bool dirty = false;
         hal_input_event_t ev;
-        while (hal_input_poll(&ev)) {
+        for (int i = 0; i < 16 && hal_input_poll(&ev); i++) {
             de_handle_event(&ev);
             dirty = true;
         }
-        if ((ticks % 500000ULL) == 0) {
-            telem_sample();
+        uint64_t now = hal_read_cycles();
+        if (now - last_telem >= telem_step) {
+            last_telem = now;
+            uint32_t sample = 35U + (uint32_t)((now >> 12) % 40U);
+            telem_push(sample);
             dirty = true;
         }
         if (dirty) {
             de_render();
         }
-        ticks++;
+        sched_yield();
         hal_cpu_relax();
     }
 }

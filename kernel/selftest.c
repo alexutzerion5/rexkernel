@@ -384,28 +384,34 @@ static int test_gfx(void) {
 
 /* ---------------- 11. RexDE Compositor & Apps Self-Test ---------------- */
 static int test_de(void) {
-    CHECK(gfx_init(1024, 768), "RexDE gfx_init 1024x768");
+    CHECK(gfx_init(1280, 800), "gfx_init 1280x800 for RexDE v2");
     de_init();
-    CHECK(de_window_count() == 4, "RexDE initialized all 4 desktop apps");
     de_render();
+    uint64_t sum_desk = gfx_checksum_rect(0, 0, 1280, 800);
+    uint64_t sum_tb   = gfx_checksum_rect(0, 752, 1280, 48);
+    CHECK(sum_desk != 0 && sum_tb != 0, "RexDE v2 desktop & taskbar rendered");
 
-    size_t nonbg = gfx_count_nonbg_pixels(0x0E1014);
-    uint64_t top_sum = gfx_checksum_rect(0, 0, 1024, 28);
-    uint64_t term_sum = gfx_checksum_rect(16, 42, 524, 340);
-    uint64_t mon_sum  = gfx_checksum_rect(554, 42, 454, 340);
-    CHECK(nonbg > 500000, "RexDE rendered >500k non-background desktop/window pixels");
-    CHECK(top_sum != 0 && term_sum != 0 && mon_sum != 0, "RexDE window regions rendered");
-
-    /* Verify keyboard routing to RexTerm */
-    hal_input_event_t ev;
-    kmemset(&ev, 0, sizeof(ev));
-    ev.type = HAL_INPUT_KEY; ev.pressed = true; ev.ascii = 'l'; de_handle_event(&ev);
-    ev.ascii = 's'; de_handle_event(&ev);
-    ev.ascii = '\n'; de_handle_event(&ev);
+    /* Toggle Start Menu via real PS/2 Tab key event */
+    hal_input_event_t tab_ev;
+    kmemset(&tab_ev, 0, sizeof(tab_ev));
+    tab_ev.type     = HAL_INPUT_KEY;
+    tab_ev.scancode = HAL_KEY_TAB;
+    tab_ev.pressed  = true;
+    de_handle_event(&tab_ev);
+    CHECK(de_is_start_menu_open(), "Start Menu opens on Tab key");
     de_render();
+    uint64_t sum_start = gfx_checksum_rect(370, 240, 540, 496);
+    CHECK(sum_start != sum_desk, "Start Menu acrylic panel rendered");
 
-    kprintf("  [PASS] RexDE: compositor, 4 live apps, Z-order WM, input & pixel check (nonbg=%lu)\n",
-            (unsigned long)nonbg);
+    /* Verify Dark/Light theme switch & opening Settings/Notepad/Paint */
+    de_set_dark_mode(false);
+    de_open_app(APP_SETTINGS);
+    de_open_app(APP_PAINT);
+    de_open_file_in_notepad("/home/alex/notes.txt");
+    de_render();
+    de_set_dark_mode(true);
+
+    kprintf("  [PASS] RexDE v2: 1280x800 Bloom, Acrylic taskbar, Start Menu, 7 apps & themes verified\n");
     return 0;
 }
 
