@@ -10,6 +10,8 @@
 #include <rex/fat32.h>
 #include <rex/pci.h>
 #include <rex/net.h>
+#include <rex/acpi.h>
+#include <rex/user.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
 #include <rex/test.h>
@@ -76,6 +78,15 @@ void kmain(void) {
         }
     }
 
+    acpi_init();
+    {
+        rex_smp_info_t smp;
+        acpi_get_smp_info(&smp);
+        kprintf("[INIT] SMP/ACPI: %u CPU(s) [%s] (MADT=%s LAPIC=0x%08x)\n",
+                (unsigned)smp.cpu_count, smp.vendor,
+                smp.madt_found ? "yes" : "no", (unsigned)smp.lapic_phys);
+    }
+
     pci_init();
     kprintf("[INIT] PCI: enumerated %lu devices\n", (unsigned long)pci_device_count());
 
@@ -93,7 +104,14 @@ void kmain(void) {
     }
 
 #if defined(REX_GUI_MODE) && (REX_GUI_MODE == 1)
-    /* Populate live hardware-counter benchmark table before launching desktop */
+    /* Run Ring 3 ELF64 demo & populate live benchmark table before launching desktop */
+    {
+        user_exec_result_t ures;
+        if (user_run_ring3_elf_demo(&ures)) {
+            kprintf("[INIT] Ring3: ELF64 pid=%u CPL=3 exit=%d syscalls=%lu\n",
+                    (unsigned)ures.pid, ures.exit_code, (unsigned long)ures.syscall_count);
+        }
+    }
     rex_run_benchmarks_only();
 
     gfx_init(1280, 800);

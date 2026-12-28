@@ -59,7 +59,113 @@ typedef struct x86_exc_frame {
     uint64_t rip, cs, rflags, rsp, ss;
 } x86_exc_frame_t;
 
-extern uint64_t isr_stub_table[32];
+extern uint64_t isr_stub_table[48];
+extern uint64_t boot_pml4[512];
+extern uint64_t boot_pdpt[512];
+extern uint64_t boot_pd[2048];
+
+static volatile uint64_t g_timer_ticks = 0;
+
+/* ---------------- 64-bit GDT + TSS (for Ring 3 IRETQ/SYSCALL & IRQ0 from Ring 3) ---------------- */
+typedef struct __attribute__((packed)) tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} tss64_t;
+
+typedef struct __attribute__((packed)) gdt_ptr64 {
+    uint16_t limit;
+    uint64_t base;
+} gdt_ptr64_t;
+
+static uint64_t g_gdt[7] __attribute__((aligned(16)));
+static tss64_t  g_tss __attribute__((aligned(16)));
+static uint8_t  g_tss_rsp0_stack[16384] __attribute__((aligned(16)));
+
+static void gdt_tss_init(void) {
+    kmemset(&g_tss, 0, sizeof(g_tss));
+    g_tss.rsp0       = (uint64_t)(uintptr_t)&g_tss_rsp0_stack[sizeof(g_tss_rsp0_stack)];
+    g_tss.iomap_base = (uint16_t)sizeof(g_tss);
+
+    g_gdt[0] = 0x0000000000000000ULL; /* 0x00: null */
+    g_gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: kernel 64-bit code */
+    g_gdt[2] = 0x00AF92000000FFFFULL; /* 0x10: kernel 64-bit data */
+    g_gdt[3] = 0x00AFF2000000FFFFULL; /* 0x18: user 64-bit data (0x1B) */
+    g_gdt[4] = 0x00AFFA000000FFFFULL; /* 0x20: user 64-bit code (0x23) */
+
+    /* 0x28..0x30: 16-byte 64-bit Available TSS descriptor */
+    uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
+    uint64_t limit = sizeof(g_tss) - 1ULL;
+    g_gdt[5] = (limit & 0xFFFFULL) |
+               ((base & 0xFFFFFFULL) << 16) |
+               (0x89ULL << 40) |
+               (((limit >> 16) & 0xFULL) << 48) |
+               (((base >> 24) & 0xFFULL) << 56);
+    g_gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+
+    gdt_ptr64_t ptr = {
+        .limit = (uint16_t)(sizeof(g_gdt) - 1),
+        .base  = (uint64_t)(uintptr_t)&g_gdt[0],
+    };
+    __asm__ volatile("lgdt %0" :: "m"(ptr) : "memory");
+    __asm__ volatile(
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%ss\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "pushq $0x08\n"
+        "lea 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        ::: "rax", "memory"
+    );
+    uint16_t tss_sel = 0x28U;
+    __asm__ volatile("ltr %0" :: "r"(tss_sel) : "memory");
+}
+
+void x86_64_allow_user_region(uintptr_t addr) {
+    /* Grant U/S bit (0x04) on PML4[0], PDPT[addr>>30], and the 2 MiB PD entry for addr */
+    boot_pml4[0] |= 0x04ULL;
+    size_t pdpt_idx = (size_t)((addr >> 30) & 0x3ULL);
+    size_t pd_idx   = (size_t)((addr >> 21) & 0x7FFULL);
+    boot_pdpt[pdpt_idx] |= 0x04ULL;
+    boot_pd[pd_idx]     |= 0x04ULL;
+    /* Reload CR3 to guarantee full TLB flush of the 2 MiB mapping */
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+}
+
+/* ---------------- 8259 PIC Remap + 100 Hz PIT Timer (IRQ0 -> vector 32) ---------------- */
+static void pic_init(void) {
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    outb(0x21, 32);   /* Master PIC -> vectors 32..39 */
+    outb(0xA1, 40);   /* Slave PIC  -> vectors 40..47 */
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    /* Unmask IRQ0 (PIT timer) only; mask all others */
+    outb(0x21, 0xFE);
+    outb(0xA1, 0xFF);
+}
+
+static void pit_init(uint32_t hz) {
+    uint32_t div = 1193182U / hz;
+    outb(0x43, 0x36); /* Channel 0, lo/hi byte, mode 3 square wave */
+    outb(0x40, (uint8_t)(div & 0xFFU));
+    outb(0x40, (uint8_t)((div >> 8) & 0xFFU));
+}
 extern void x86_64_syscall_entry(void);
 
 static idt_entry_t g_idt[256] __attribute__((aligned(16)));
@@ -75,6 +181,18 @@ static void idt_set_gate(int vec, uint64_t handler, uint8_t flags) {
 }
 
 void x86_64_exception_handler(x86_exc_frame_t *f) {
+    /* Hardware IRQs (vectors 32..47) */
+    if (f->vector >= 32ULL && f->vector < 48ULL) {
+        if (f->vector == 32ULL) {
+            g_timer_ticks++;
+        }
+        if (f->vector >= 40ULL) {
+            outb(0xA0, 0x20);
+        }
+        outb(0x20, 0x20);
+        return;
+    }
+
     uint64_t cr2 = 0;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     kprintf("\n[EXC x86_64] vector=%lu err=0x%lx rip=0x%lx cs=0x%lx rflags=0x%lx cr2=0x%lx\n",
@@ -102,7 +220,7 @@ static void serial_init(void) {
 
 static void idt_init(void) {
     kmemset(g_idt, 0, sizeof(g_idt));
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 48; i++) {
         idt_set_gate(i, isr_stub_table[i], 0x8E);
     }
     idt_ptr_t ptr = {
@@ -127,9 +245,17 @@ const char *hal_arch_name(void) {
 
 void hal_init(void) {
     serial_init();
+    gdt_tss_init();
     idt_init();
+    pic_init();
+    pit_init(100U);
     syscall_msr_init();
     g_boot_cycles = hal_read_cycles();
+    hal_irq_enable();
+}
+
+uint64_t hal_timer_ticks(void) {
+    return g_timer_ticks;
 }
 
 void hal_serial_putc(char c) {

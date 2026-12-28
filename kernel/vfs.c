@@ -1,5 +1,6 @@
 #include <rex/vfs.h>
 #include <rex/fat32.h>
+#include <rex/acpi.h>
 #include <rex/pmm.h>
 #include <rex/slab.h>
 #include <rex/sched.h>
@@ -201,6 +202,32 @@ static ssize_t proc_uptime(char *buf, size_t cap) {
     return (ssize_t)((n >= 0 && (size_t)n < cap) ? (size_t)n : (cap > 0 ? cap - 1 : 0));
 }
 
+
+static ssize_t proc_cpuinfo(char *buf, size_t cap) {
+    rex_smp_info_t smp;
+    acpi_get_smp_info(&smp);
+    size_t pos = 0;
+    pos += (size_t)ksnprintf(buf + pos, (pos < cap) ? cap - pos : 0,
+        "Vendor:     %s\n"
+        "Model:      %s\n"
+        "CPUs:       %u (ACPI=%s MADT=%s LAPIC=0x%08x)\n"
+        "Timer IRQ0: %lu ticks (100 Hz)\n",
+        smp.vendor, smp.brand,
+        (unsigned)smp.cpu_count,
+        smp.acpi_found ? "yes" : "no",
+        smp.madt_found ? "yes" : "no",
+        (unsigned)smp.lapic_phys,
+        (unsigned long)hal_timer_ticks());
+    for (uint32_t i = 0; i < smp.cpu_count && i < REX_MAX_CPUS; i++) {
+        pos += (size_t)ksnprintf(buf + pos, (pos < cap) ? cap - pos : 0,
+            "  cpu%u: apic_id=%u acpi_id=%u role=%s\n",
+            (unsigned)i, (unsigned)smp.cpus[i].apic_id,
+            (unsigned)smp.cpus[i].acpi_id,
+            smp.cpus[i].is_bsp ? "BSP" : "AP");
+    }
+    return (ssize_t)((pos < cap) ? pos : (cap > 0 ? cap - 1 : 0));
+}
+
 static void register_proc_file(vfs_node_t *proc_dir, const char *name, vfs_proc_read_fn fn) {
     vfs_node_t *n = alloc_node(VFS_PROC, name, proc_dir);
     if (n) {
@@ -234,6 +261,7 @@ void vfs_init(void) {
     register_proc_file(proc_dir, "meminfo", proc_meminfo);
     register_proc_file(proc_dir, "sched",   proc_sched);
     register_proc_file(proc_dir, "uptime",  proc_uptime);
+    register_proc_file(proc_dir, "cpuinfo", proc_cpuinfo);
 
     char os_rel[256];
     ksnprintf(os_rel, sizeof(os_rel),

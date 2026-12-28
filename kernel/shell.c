@@ -320,6 +320,16 @@ int rexsh_exec(rexsh_state_t *sh, const char *cmdline) {
     }
 
 
+    if (kstrcmp(cmd, "lscpu") == 0) {
+        char data[768];
+        ssize_t n = vfs_read("/proc/cpuinfo", data, sizeof(data) - 1, 0);
+        if (n > 0) {
+            data[n] = '\0';
+            sh_puts(sh, data);
+        }
+        return 0;
+    }
+
     if (kstrcmp(cmd, "lspci") == 0) {
         size_t n = pci_device_count();
         sh_printf(sh, "PCI devices (%lu):\n", (unsigned long)n);

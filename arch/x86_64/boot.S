@@ -8,10 +8,13 @@ multiboot_header:
 
 .section .bss
 .align 4096
+.global boot_pml4
 boot_pml4:
     .skip 4096
+.global boot_pdpt
 boot_pdpt:
     .skip 4096
+.global boot_pd
 boot_pd:
     .skip 16384                   /* 4 x 4 KiB page directories = 4 GiB identity map */
 

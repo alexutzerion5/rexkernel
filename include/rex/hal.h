@@ -52,6 +52,7 @@ void        hal_serial_puts(const char *s);
 uint64_t    hal_read_cycles(void);
 uint64_t    hal_counter_freq_hz(void);
 uint64_t    hal_uptime_ms(void);
+uint64_t    hal_timer_ticks(void);
 void        hal_cpu_relax(void);
 
 /* Real-Time Clock (CMOS RTC on x86_64, PL031 RTC on aarch64) */

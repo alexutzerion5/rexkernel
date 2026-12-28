@@ -28,6 +28,8 @@ KERNEL_SRCS := \
 	kernel/pci.c \
 	kernel/e1000.c \
 	kernel/net.c \
+	kernel/acpi.c \
+	kernel/user.c \
 	kernel/shell.c \
 	kernel/gfx.c \
 	kernel/font8x16.c \
@@ -96,7 +98,7 @@ build-aarch64: $(ARM_ELF)
 test-x86_64: build-x86_64
 	@set +e; \
 	timeout 30 qemu-system-x86_64 \
-		-machine q35 -cpu max -m 256M \
+		-machine q35 -cpu max -smp 4 -m 256M \
 		-nographic -no-reboot \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-kernel $(X86_ELF); \

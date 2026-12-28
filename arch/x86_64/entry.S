@@ -30,21 +30,25 @@ hal_context_switch:
 
 /*
  * Hardware SYSCALL entry point (loaded into IA32_LSTAR).
- * Hardware saves: RIP -> RCX, RFLAGS -> R11.
- * Syscall ABI: RAX = num, RDI = a0, RSI = a1, RDX = a2, R10 = a3.
- * Dispatches to: uint64_t rex_syscall_dispatch(num, a0, a1, a2, a3)
+ * Supports BOTH Ring 0 fast-path syscalls (g_in_user_mode == 0)
+ * AND true Ring 3 (CPL=3) userspace SYSCALL/SYSRET (g_in_user_mode == 1).
  */
 .global x86_64_syscall_entry
 .extern rex_syscall_dispatch
+.extern rex_user_syscall
+.extern g_in_user_mode
+.extern g_user_saved_rsp
+.extern g_user_kstack_top
 .align 16
 x86_64_syscall_entry:
-    /* Save return RIP (rcx), RFLAGS (r11), and maintain 16-byte stack alignment */
+    cmpq $0, g_in_user_mode(%rip)
+    jne  .Lring3_syscall
+
+    /* Ring 0 fast path */
     push %rcx
     push %r11
     sub  $8, %rsp
 
-    /* Shuffle registers into System V C ABI:
-       rdi=num(rax), rsi=a0(rdi), rdx=a1(rsi), rcx=a2(rdx), r8=a3(r10) */
     mov %r10, %r8
     mov %rdx, %rcx
     mov %rsi, %rdx
@@ -57,13 +61,95 @@ x86_64_syscall_entry:
     pop %r11
     pop %rcx
 
-    /* Restore RFLAGS and return directly to caller RIP (ring-0 fast path) */
     push %r11
     popfq
     jmp *%rcx
 
+.Lring3_syscall:
+    /* Ring 3 SYSCALL path: switch to kernel stack cleanly */
+    mov %rsp, g_user_saved_rsp(%rip)
+    mov g_user_kstack_top(%rip), %rsp
+
+    push %rcx                      /* user RIP */
+    push %r11                      /* user RFLAGS */
+    push g_user_saved_rsp(%rip)    /* user RSP */
+
+    /* Shuffle registers into System V C ABI */
+    mov %r10, %r8
+    mov %rdx, %rcx
+    mov %rsi, %rdx
+    mov %rdi, %rsi
+    mov %rax, %rdi
+
+    call rex_user_syscall
+
+    pop %rdx                       /* user RSP */
+    pop %r11                       /* user RFLAGS */
+    pop %rcx                       /* user RIP */
+    mov %rdx, %rsp
+    sysretq
+
 /*
- * IDT Exception & Interrupt Stubs
+ * void x86_64_enter_ring3(uintptr_t entry_rip [%rdi], uintptr_t user_rsp [%rsi])
+ * Saves kernel callee-saved context, marks g_in_user_mode=1, and enters Ring 3 via IRETQ.
+ */
+.global x86_64_enter_ring3
+.global x86_64_user_exit_return
+.extern g_user_ret_ctx
+.align 16
+x86_64_enter_ring3:
+    lea g_user_ret_ctx(%rip), %rax
+    mov %rbx,  0(%rax)
+    mov %rbp,  8(%rax)
+    mov %r12, 16(%rax)
+    mov %r13, 24(%rax)
+    mov %r14, 32(%rax)
+    mov %r15, 40(%rax)
+    mov %rsp, 48(%rax)
+
+    movq $1, g_in_user_mode(%rip)
+
+    /* Prepare IRETQ frame for Ring 3: SS=0x1B, RSP, RFLAGS=0x202, CS=0x23, RIP */
+    cli
+    mov $0x1B, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+
+    pushq $0x1B          /* User SS (0x18 | 3) */
+    pushq %rsi           /* User RSP */
+    pushq $0x202         /* RFLAGS: IF=1, reserved bit 1=1 */
+    pushq $0x23          /* User CS (0x20 | 3) */
+    pushq %rdi           /* User RIP */
+    iretq
+
+/*
+ * __attribute__((noreturn)) void x86_64_user_exit_return(void)
+ * Called from rex_user_syscall on SYS_EXIT to return cleanly to x86_64_enter_ring3's caller.
+ */
+.align 16
+x86_64_user_exit_return:
+    movq $0, g_in_user_mode(%rip)
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+
+    lea g_user_ret_ctx(%rip), %rax
+    mov  0(%rax), %rbx
+    mov  8(%rax), %rbp
+    mov 16(%rax), %r12
+    mov 24(%rax), %r13
+    mov 32(%rax), %r14
+    mov 40(%rax), %r15
+    mov 48(%rax), %rsp
+    sti
+    ret
+
+/*
+ * IDT Exception & Hardware IRQ Stubs (0..47)
  */
 .extern x86_64_exception_handler
 
@@ -115,6 +201,24 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
+/* Remapped 8259 PIC Hardware IRQs (IRQ0..IRQ15 -> vectors 32..47) */
+ISR_NOERR 32
+ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
+
 isr_common:
     push %r15
     push %r14
@@ -165,3 +269,7 @@ isr_stub_table:
     .quad isr_stub_20, isr_stub_21, isr_stub_22, isr_stub_23
     .quad isr_stub_24, isr_stub_25, isr_stub_26, isr_stub_27
     .quad isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31
+    .quad isr_stub_32, isr_stub_33, isr_stub_34, isr_stub_35
+    .quad isr_stub_36, isr_stub_37, isr_stub_38, isr_stub_39
+    .quad isr_stub_40, isr_stub_41, isr_stub_42, isr_stub_43
+    .quad isr_stub_44, isr_stub_45, isr_stub_46, isr_stub_47

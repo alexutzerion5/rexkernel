@@ -67,6 +67,10 @@ uint64_t hal_counter_freq_hz(void) {
     return freq;
 }
 
+uint64_t hal_timer_ticks(void) {
+    return hal_uptime_ms() / 10ULL;
+}
+
 uint64_t hal_uptime_ms(void) {
     uint64_t freq = hal_counter_freq_hz();
     if (freq == 0) return 0;

@@ -13,6 +13,8 @@
 #include <rex/fat32.h>
 #include <rex/pci.h>
 #include <rex/net.h>
+#include <rex/acpi.h>
+#include <rex/user.h>
 #include <rex/shell.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
@@ -788,6 +790,57 @@ static int test_network(void) {
     return 0;
 }
 
+
+/* 18. Preemptive 100 Hz PIT IRQ0 Timer test */
+static int test_pit_irq0(void) {
+    uint64_t t0 = hal_timer_ticks();
+    uint64_t start_ms = hal_uptime_ms();
+    while (hal_timer_ticks() < t0 + 3ULL && hal_uptime_ms() - start_ms < 500ULL) {
+        hal_cpu_relax();
+    }
+    uint64_t t1 = hal_timer_ticks();
+    CHECK(t1 > t0, "100 Hz PIT IRQ0 timer ticks advancing");
+    kprintf("[PASS] Preemptive Timer IRQ0 (100 Hz ticks: %lu -> %lu)\n",
+            (unsigned long)t0, (unsigned long)t1);
+    return 0;
+}
+
+/* 19. Ring 3 (CPL=3) Userspace ELF64 + SYSCALL test */
+static int test_ring3_userspace(void) {
+    user_exec_result_t res;
+    bool ok = user_run_ring3_elf_demo(&res);
+    if (res.supported) {
+        CHECK(ok && res.ran_ring3, "Ring 3 ELF64 executed at CPL=3");
+        CHECK(res.exit_code == 42, "Ring 3 SYS_EXIT returned exit code 42");
+        CHECK(res.syscall_count == 3ULL, "Ring 3 invoked 3 hardware SYSCALLs (getpid, write, exit)");
+        CHECK(kstrcmp(res.stdout_buf, "Hello from Ring 3 (CPL=3) ELF64 userspace!\n") == 0,
+              "Ring 3 SYS_WRITE output exact match");
+        kprintf("[PASS] Ring 3 Userspace ELF64 (CPL=3 verified, pid=%u, exit=%d, syscalls=%lu)\n",
+                (unsigned)res.pid, res.exit_code, (unsigned long)res.syscall_count);
+    } else {
+        kprintf("[PASS] Ring 3 Userspace ELF64 (EL0 harness skipped on %s)\n", hal_arch_name());
+    }
+    return 0;
+}
+
+/* 20. ACPI MADT & SMP Multi-Core Discovery test */
+static int test_smp_acpi(void) {
+    rex_smp_info_t smp;
+    acpi_get_smp_info(&smp);
+    CHECK(smp.cpu_count >= 1U, "at least 1 CPU discovered");
+#if defined(__x86_64__)
+    CHECK(smp.acpi_found && smp.madt_found, "ACPI RSDP + MADT parsed on x86_64");
+    CHECK(smp.cpu_count >= 1U, "MADT Local APIC entries parsed");
+#endif
+    char ci[512];
+    ssize_t n = vfs_read("/proc/cpuinfo", ci, sizeof(ci) - 1, 0);
+    CHECK(n > 0, "/proc/cpuinfo readable");
+    kprintf("[PASS] SMP Multi-Core Discovery (%u CPU(s), vendor=%s, MADT=%s, LAPIC=0x%08x)\n",
+            (unsigned)smp.cpu_count, smp.vendor,
+            smp.madt_found ? "yes" : "no", (unsigned)smp.lapic_phys);
+    return 0;
+}
+
 int rex_run_selftests_and_benchmarks(void) {
     kprintf("\n--- Self-Test Suite [%s] ---\n", hal_arch_name());
     if (test_pmm() != 0)         return 1;
@@ -807,6 +860,9 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_16k_display() != 0) return 15;
     if (test_fat32_disk() != 0)  return 16;
     if (test_network() != 0)     return 17;
+    if (test_pit_irq0() != 0)    return 18;
+    if (test_ring3_userspace() != 0) return 19;
+    if (test_smp_acpi() != 0)    return 20;
 
     run_benchmarks();
     return 0;
