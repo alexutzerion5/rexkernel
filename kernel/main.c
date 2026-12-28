@@ -6,6 +6,8 @@
 #include <rex/sched.h>
 #include <rex/syscall.h>
 #include <rex/vfs.h>
+#include <rex/blk.h>
+#include <rex/fat32.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
 #include <rex/test.h>
@@ -53,7 +55,24 @@ void kmain(void) {
     kprintf("[INIT] Scheduler: O(1) %d-level priority bitmap ready\n", SCHED_NUM_PRIORITIES);
 
     vfs_init();
-    kprintf("[INIT] VFS/RamFS: mounted / (/etc, /proc, /home/alex, /tmp)\n");
+    kprintf("[INIT] VFS/RamFS: mounted / (/etc, /proc, /home/alex, /tmp, /disk)\n");
+
+    if (blk_init()) {
+        blk_info_t bi;
+        blk_get_info(&bi);
+        kprintf("[INIT] Block: %s (%s, %lu sectors, %lu KiB)\n",
+                bi.model, bi.is_ramdisk ? "RAM-Disk" : "ATA PIO",
+                (unsigned long)bi.sector_count,
+                (unsigned long)((bi.sector_count * BLK_SECTOR_SIZE) / 1024ULL));
+        if (fat32_mount()) {
+            fat32_info_t fi;
+            fat32_get_info(&fi);
+            kprintf("[INIT] FAT32: mounted /disk label='%s' (%u clusters, %lu KiB)\n",
+                    fi.label, fi.total_clusters, (unsigned long)(fi.volume_bytes / 1024ULL));
+        } else {
+            kprintf("[INIT] FAT32: no valid FAT32 volume found on block device\n");
+        }
+    }
 
 #if defined(REX_GUI_MODE) && (REX_GUI_MODE == 1)
     /* Populate live hardware-counter benchmark table before launching desktop */

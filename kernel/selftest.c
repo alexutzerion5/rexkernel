@@ -9,6 +9,8 @@
 #include <rex/sched.h>
 #include <rex/syscall.h>
 #include <rex/vfs.h>
+#include <rex/blk.h>
+#include <rex/fat32.h>
 #include <rex/shell.h>
 #include <rex/gfx.h>
 #include <rex/de.h>
@@ -679,6 +681,66 @@ static int test_16k_display(void) {
     return 0;
 }
 
+
+/* 16. Persistent Block Device (ATA PIO / RAM-Disk) & FAT32 Filesystem test */
+static int test_fat32_disk(void) {
+    CHECK(blk_is_present(), "block device present");
+    CHECK(fat32_is_mounted(), "FAT32 mounted at /disk");
+
+    blk_info_t bi;
+    blk_get_info(&bi);
+    fat32_info_t fi;
+    fat32_get_info(&fi);
+
+    /* Basic FAT32 mkdir / write / read / readdir / unlink test */
+    CHECK(vfs_mkdir("/disk/TESTDIR") != NULL, "FAT32 mkdir /disk/TESTDIR");
+    const char *msg = "RexOS FAT32 real sector read/write test!\n";
+    ssize_t w = vfs_write("/disk/TESTDIR/HELLO.TXT", msg, kstrlen(msg));
+    CHECK(w == (ssize_t)kstrlen(msg), "FAT32 write /disk/TESTDIR/HELLO.TXT");
+
+    char buf[128];
+    kmemset(buf, 0, sizeof(buf));
+    ssize_t r = vfs_read("/disk/TESTDIR/HELLO.TXT", buf, sizeof(buf) - 1, 0);
+    CHECK(r == (ssize_t)kstrlen(msg) && kstrcmp(buf, msg) == 0, "FAT32 readback exact match");
+
+    vfs_dirent_t ents[16];
+    int n = vfs_readdir("/disk/TESTDIR", ents, 16);
+    CHECK(n >= 1, "FAT32 readdir /disk/TESTDIR");
+    bool found_hello = false;
+    for (int i = 0; i < n; i++) {
+        if (kstrcmp(ents[i].name, "HELLO.TXT") == 0) found_hello = true;
+    }
+    CHECK(found_hello, "FAT32 readdir finds HELLO.TXT");
+
+    CHECK(vfs_unlink("/disk/TESTDIR/HELLO.TXT"), "FAT32 unlink HELLO.TXT");
+    CHECK(vfs_unlink("/disk/TESTDIR"), "FAT32 unlink empty dir TESTDIR");
+
+    /* Cross-reboot persistence verification via /disk/PERSIST.TXT */
+    static const char persist_stamp[] = "REXOS-PERSIST-V04-STAMP-987654321\n";
+    vfs_stat_info_t pst;
+    if (vfs_stat("/disk/PERSIST.TXT", &pst)) {
+        kmemset(buf, 0, sizeof(buf));
+        ssize_t pr = vfs_read("/disk/PERSIST.TXT", buf, sizeof(buf) - 1, 0);
+        CHECK(pr == (ssize_t)kstrlen(persist_stamp) && kstrcmp(buf, persist_stamp) == 0,
+              "FAT32 cross-reboot PERSIST.TXT exact match");
+        kprintf("[DISK-BOOT2] VERIFIED /disk/PERSIST.TXT ACROSS REBOOT (%s)\n",
+                bi.is_ramdisk ? "RAM-Disk" : "ATA PIO");
+    } else {
+        ssize_t pw = vfs_write("/disk/PERSIST.TXT", persist_stamp, kstrlen(persist_stamp));
+        CHECK(pw == (ssize_t)kstrlen(persist_stamp), "FAT32 write /disk/PERSIST.TXT");
+        kmemset(buf, 0, sizeof(buf));
+        ssize_t pr = vfs_read("/disk/PERSIST.TXT", buf, sizeof(buf) - 1, 0);
+        CHECK(pr == (ssize_t)kstrlen(persist_stamp) && kstrcmp(buf, persist_stamp) == 0,
+              "FAT32 immediate readback of PERSIST.TXT");
+        kprintf("[DISK-BOOT1] WROTE /disk/PERSIST.TXT (%s)\n",
+                bi.is_ramdisk ? "RAM-Disk" : "ATA PIO");
+    }
+
+    kprintf("[PASS] FAT32 Disk (%s, label='%s', %u clusters, /disk mounted)\n",
+            bi.is_ramdisk ? "RAM-Disk" : "ATA PIO", fi.label, fi.total_clusters);
+    return 0;
+}
+
 int rex_run_selftests_and_benchmarks(void) {
     kprintf("\n--- Self-Test Suite [%s] ---\n", hal_arch_name());
     if (test_pmm() != 0)         return 1;
@@ -696,6 +758,7 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_elf() != 0)         return 13;
     if (test_1eb_ram() != 0)     return 14;
     if (test_16k_display() != 0) return 15;
+    if (test_fat32_disk() != 0)  return 16;
 
     run_benchmarks();
     return 0;

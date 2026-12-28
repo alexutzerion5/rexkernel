@@ -1,4 +1,5 @@
 #include <rex/vfs.h>
+#include <rex/fat32.h>
 #include <rex/pmm.h>
 #include <rex/slab.h>
 #include <rex/sched.h>
@@ -108,6 +109,21 @@ static bool split_parent_locked(const char *path, vfs_node_t **out_parent, char 
     return true;
 }
 
+
+/* ---------------- /disk FAT32 mount dispatch ---------------- */
+static bool is_disk_path(const char *path, const char **out_rel) {
+    if (!path || !fat32_is_mounted()) return false;
+    if (kstrcmp(path, "/disk") == 0 || kstrcmp(path, "/disk/") == 0) {
+        if (out_rel) *out_rel = "/";
+        return true;
+    }
+    if (kstrncmp(path, "/disk/", 6) == 0) {
+        if (out_rel) *out_rel = path + 5; /* keeps leading '/' */
+        return true;
+    }
+    return false;
+}
+
 /* ---------------- Dynamic /proc generators ---------------- */
 
 static ssize_t proc_meminfo(char *buf, size_t cap) {
@@ -209,9 +225,11 @@ void vfs_init(void) {
     vfs_node_t *home_dir = alloc_node(VFS_DIR, "home", g_root);
     vfs_node_t *alex_dir = alloc_node(VFS_DIR, "alex", home_dir);
     vfs_node_t *tmp_dir  = alloc_node(VFS_DIR, "tmp", g_root);
+    vfs_node_t *disk_dir = alloc_node(VFS_DIR, "disk", g_root);
     REX_UNUSED(etc_dir);
     REX_UNUSED(alex_dir);
     REX_UNUSED(tmp_dir);
+    REX_UNUSED(disk_dir);
 
     register_proc_file(proc_dir, "meminfo", proc_meminfo);
     register_proc_file(proc_dir, "sched",   proc_sched);
@@ -269,6 +287,10 @@ vfs_node_t *vfs_resolve(const char *path) {
 }
 
 vfs_node_t *vfs_mkdir(const char *path) {
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_mkdir(rel) ? vfs_resolve("/disk") : NULL;
+    }
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *existing = resolve_locked(path);
     if (existing) {
@@ -288,6 +310,10 @@ vfs_node_t *vfs_mkdir(const char *path) {
 }
 
 vfs_node_t *vfs_create(const char *path) {
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return (fat32_write(rel, "", 0) >= 0) ? vfs_resolve("/disk") : NULL;
+    }
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *existing = resolve_locked(path);
     if (existing) {
@@ -308,6 +334,10 @@ vfs_node_t *vfs_create(const char *path) {
 
 ssize_t vfs_write(const char *path, const void *buf, size_t len) {
     if (!path || (!buf && len > 0)) return -1;
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_write(rel, buf, len);
+    }
     if (len > VFS_MAX_FILE_DATA) len = VFS_MAX_FILE_DATA;
 
     rex_spin_lock(&g_vfs_lock);
@@ -350,6 +380,10 @@ ssize_t vfs_write(const char *path, const void *buf, size_t len) {
 
 ssize_t vfs_read(const char *path, void *buf, size_t len, size_t offset) {
     if (!path || !buf) return -1;
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_read(rel, buf, len, offset);
+    }
 
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *n = resolve_locked(path);
@@ -385,6 +419,10 @@ ssize_t vfs_read(const char *path, void *buf, size_t len, size_t offset) {
 }
 
 bool vfs_unlink(const char *path) {
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_unlink(rel);
+    }
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *n = resolve_locked(path);
     if (!n || n == g_root || n->type == VFS_PROC) {
@@ -419,6 +457,10 @@ bool vfs_unlink(const char *path) {
 
 int vfs_readdir(const char *path, vfs_dirent_t *out, size_t max_entries) {
     if (!path || !out) return -1;
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_readdir(rel, out, max_entries);
+    }
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *dir = resolve_locked(path);
     if (!dir || dir->type != VFS_DIR) {
@@ -440,6 +482,10 @@ int vfs_readdir(const char *path, vfs_dirent_t *out, size_t max_entries) {
 
 bool vfs_stat(const char *path, vfs_stat_info_t *out) {
     if (!path || !out) return false;
+    const char *rel = NULL;
+    if (is_disk_path(path, &rel)) {
+        return fat32_stat(rel, out);
+    }
     rex_spin_lock(&g_vfs_lock);
     vfs_node_t *n = resolve_locked(path);
     if (!n) {

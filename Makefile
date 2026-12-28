@@ -23,6 +23,8 @@ KERNEL_SRCS := \
 	kernel/sched.c \
 	kernel/syscall.c \
 	kernel/vfs.c \
+	kernel/ata.c \
+	kernel/fat32.c \
 	kernel/shell.c \
 	kernel/gfx.c \
 	kernel/font8x16.c \
@@ -53,7 +55,7 @@ X86_ELF64 := $(BUILD_DIR)/rexkernel-x86_64.elf64
 X86_ELF   := $(BUILD_DIR)/rexkernel-x86_64.elf
 ARM_ELF   := $(BUILD_DIR)/rexkernel-aarch64.elf
 
-.PHONY: all build-x86_64 build-aarch64 build-gui-x86_64 test-x86_64 test-aarch64 test screenshot-x86_64 run-gui-x86_64 clean
+.PHONY: all build-x86_64 build-aarch64 build-gui-x86_64 test-x86_64 test-aarch64 test disk test-disk iso test-iso screenshot-x86_64 run-gui-x86_64 clean
 
 all: build-x86_64 build-aarch64
 
@@ -140,3 +142,74 @@ screenshot-x86_64: build-gui-x86_64
 
 run-gui-x86_64: build-gui-x86_64
 	qemu-system-x86_64 -machine q35 -cpu max -m 256M -vga std -serial stdio -kernel $(X86_GUI_ELF)
+
+DISK_IMG      := $(BUILD_DIR)/rexos-disk.img
+DISK_TEST_IMG := $(BUILD_DIR)/rexos-disk-test.img
+ISO_IMG       := $(BUILD_DIR)/rexos.iso
+MKFS_FAT      := $(shell which mkfs.fat 2>/dev/null || echo /usr/sbin/mkfs.fat)
+
+disk:
+	@mkdir -p $(BUILD_DIR)
+	dd if=/dev/zero of=$(DISK_IMG) bs=1M count=34 status=none
+	$(MKFS_FAT) -F 32 -s 1 -n REXOSDISK $(DISK_IMG) >/dev/null
+	@printf "Welcome to RexOS v0.4.0 Persistent FAT32 Disk!\nMounted automatically at /disk via ATA PIO.\n" > $(BUILD_DIR)/_readme.txt
+	@printf "RexOS Persistent Notes\n======================\nFiles saved here survive full VM reboots.\n" > $(BUILD_DIR)/_notes.txt
+	mcopy -i $(DISK_IMG) $(BUILD_DIR)/_readme.txt ::/README.TXT
+	mcopy -i $(DISK_IMG) $(BUILD_DIR)/_notes.txt ::/NOTES.TXT
+	@rm -f $(BUILD_DIR)/_readme.txt $(BUILD_DIR)/_notes.txt
+	@echo "[DISK] Created 34 MiB FAT32 disk image: $(DISK_IMG)"
+
+test-disk: build-x86_64
+	@mkdir -p $(BUILD_DIR)
+	@rm -f $(DISK_TEST_IMG)
+	dd if=/dev/zero of=$(DISK_TEST_IMG) bs=1M count=34 status=none
+	$(MKFS_FAT) -F 32 -s 1 -n REXOSDISK $(DISK_TEST_IMG) >/dev/null
+	@printf "RexOS FAT32 Persistence Test Disk\n" > $(BUILD_DIR)/_readme.txt
+	mcopy -i $(DISK_TEST_IMG) $(BUILD_DIR)/_readme.txt ::/README.TXT
+	@rm -f $(BUILD_DIR)/_readme.txt
+	@echo "=== FAT32 Cross-Reboot Persistence Test: BOOT 1 (Write) ==="
+	@set +e; \
+	out1=$$(timeout 30 qemu-system-x86_64 \
+		-machine pc -cpu max -m 256M \
+		-nographic -no-reboot \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		-drive file=$(DISK_TEST_IMG),format=raw,if=ide \
+		-kernel $(X86_ELF)); \
+	rc=$$?; \
+	echo "$$out1" | grep -E "Block:|FAT32:|DISK-BOOT1|ALL TESTS PASSED|FAIL"; \
+	if [ "$$rc" -ne 1 ]; then echo "Boot 1 unexpected exit $$rc"; exit 1; fi; \
+	echo "$$out1" | grep -q "DISK-BOOT1.*ATA PIO" || { echo "Boot 1 missing ATA PIO write"; exit 1; }
+	@echo "=== FAT32 Cross-Reboot Persistence Test: BOOT 2 (Read & Verify) ==="
+	@set +e; \
+	out2=$$(timeout 30 qemu-system-x86_64 \
+		-machine pc -cpu max -m 256M \
+		-nographic -no-reboot \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		-drive file=$(DISK_TEST_IMG),format=raw,if=ide \
+		-kernel $(X86_ELF)); \
+	rc=$$?; \
+	echo "$$out2" | grep -E "Block:|FAT32:|DISK-BOOT2|ALL TESTS PASSED|FAIL"; \
+	if [ "$$rc" -ne 1 ]; then echo "Boot 2 unexpected exit $$rc"; exit 1; fi; \
+	echo "$$out2" | grep -q "DISK-BOOT2.*ATA PIO" || { echo "Boot 2 missing ATA PIO verify"; exit 1; }
+	@echo "=== Host mtools verification of PERSIST.TXT on FAT32 image ==="
+	@mtype -i $(DISK_TEST_IMG) ::/PERSIST.TXT | grep -q "REXOS-PERSIST-V04-STAMP-987654321"
+	@echo "[PASS] Cross-reboot FAT32 persistence + host mtools readback verified!"
+
+iso: build-gui-x86_64 build-x86_64
+	@rm -rf $(BUILD_DIR)/isodir
+	@mkdir -p $(BUILD_DIR)/isodir/boot/grub
+	cp $(X86_GUI_ELF) $(BUILD_DIR)/isodir/boot/rexos-gui.elf
+	cp $(X86_ELF)     $(BUILD_DIR)/isodir/boot/rexos-test.elf
+	@printf 'set timeout=1\nset default=0\n\nmenuentry "RexOS v0.4.0 (RexDE Desktop)" {\n    multiboot /boot/rexos-gui.elf\n    boot\n}\n\nmenuentry "RexOS v0.4.0 (Self-Test & Benchmarks)" {\n    multiboot /boot/rexos-test.elf\n    boot\n}\n' > $(BUILD_DIR)/isodir/boot/grub/grub.cfg
+	grub-mkrescue -o $(ISO_IMG) $(BUILD_DIR)/isodir 2>/dev/null
+	@ls -lh $(ISO_IMG)
+
+test-iso: iso
+	@echo "=== Booting $(ISO_IMG) in QEMU ==="
+	@set +e; \
+	out=$$(timeout 15 qemu-system-x86_64 \
+		-machine pc -cpu max -m 256M \
+		-display none -serial stdio -no-reboot \
+		-cdrom $(ISO_IMG) -boot d 2>/dev/null); \
+	echo "$$out" | head -n 25; \
+	echo "$$out" | grep -q "REXOS" && echo "$$out" | grep -q "\[REXDE\] READY" && echo "[PASS] Bootable ISO verified in QEMU!"
