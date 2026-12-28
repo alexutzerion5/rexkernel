@@ -119,3 +119,39 @@ __attribute__((noreturn)) void hal_exit(int code) {
         __asm__ volatile("wfe");
     }
 }
+
+/* ---------------- Offscreen Framebuffer & Input HAL (aarch64) ---------------- */
+static uint32_t      g_fb_offscreen[HAL_FB_MAX_W * HAL_FB_MAX_H] __attribute__((aligned(64)));
+static hal_fb_info_t g_fb_info;
+
+bool hal_fb_init(uint32_t width, uint32_t height, hal_fb_info_t *out) {
+    if (width == 0 || width > HAL_FB_MAX_W) width = HAL_FB_MAX_W;
+    if (height == 0 || height > HAL_FB_MAX_H) height = HAL_FB_MAX_H;
+    g_fb_info.addr        = g_fb_offscreen;
+    g_fb_info.width       = width;
+    g_fb_info.height      = height;
+    g_fb_info.pitch       = width * 4U;
+    g_fb_info.bpp         = 32;
+    g_fb_info.is_hardware = false;
+    if (out) *out = g_fb_info;
+    return true;
+}
+
+void hal_fb_present(const uint32_t *backbuffer, uint32_t width, uint32_t height) {
+    if (!g_fb_info.addr || !backbuffer) return;
+    uint32_t w = (width < g_fb_info.width) ? width : g_fb_info.width;
+    uint32_t h = (height < g_fb_info.height) ? height : g_fb_info.height;
+    size_t qwords = ((size_t)w * (size_t)h) / 2UL;
+    const uint64_t *src = (const uint64_t *)backbuffer;
+    uint64_t       *dst = (uint64_t *)g_fb_info.addr;
+    for (size_t i = 0; i < qwords; i++) {
+        dst[i] = src[i];
+    }
+}
+
+void hal_input_init(void) {}
+
+bool hal_input_poll(hal_input_event_t *out) {
+    REX_UNUSED(out);
+    return false;
+}

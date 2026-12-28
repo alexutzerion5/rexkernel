@@ -10,6 +10,7 @@
 #include <rex/syscall.h>
 #include <rex/vfs.h>
 #include <rex/shell.h>
+#include <rex/gfx.h>
 
 #define CHECK(cond, msg) do { \
     if (REX_UNLIKELY(!(cond))) { \
@@ -354,6 +355,31 @@ static int test_shell(void) {
     return 0;
 }
 
+/* ---------------- 10. 2D Graphics & Font Engine Self-Test ---------------- */
+static int test_gfx(void) {
+    CHECK(gfx_init(1024, 768), "gfx_init 1024x768 succeeds");
+    CHECK(gfx_width() == 1024 && gfx_height() == 768, "gfx dimensions 1024x768");
+
+    gfx_clear(0x0E1014);
+    CHECK(gfx_count_nonbg_pixels(0x0E1014) == 0, "gfx_clear fills uniformly");
+
+    gfx_fill_rounded_rect(40, 40, 240, 120, 4, 0x151921);
+    gfx_draw_rounded_rect(40, 40, 240, 120, 4, 0x2B3242);
+    gfx_draw_text(56, 60, "RexOS 2D GFX 8x16", 0xE6EAF0);
+    uint32_t samples[6] = { 10, 25, 18, 42, 36, 58 };
+    gfx_draw_sparkline(56, 90, 200, 50, samples, 6, 0x4C8DFF, 0x232936);
+    gfx_present();
+
+    size_t nonbg = gfx_count_nonbg_pixels(0x0E1014);
+    uint64_t sum = gfx_checksum_rect(40, 40, 240, 120);
+    CHECK(nonbg > 20000, "gfx rendered >20k non-background pixels");
+    CHECK(sum != 0, "gfx checksum non-zero");
+
+    kprintf("  [PASS] 2D Graphics: 1024x768x32bpp rasterizer, 8x16 font, sparkline (nonbg=%lu)\n",
+            (unsigned long)nonbg);
+    return 0;
+}
+
 /* ---------------- Microbenchmark Harness ---------------- */
 static rex_bench_result_t g_bench_results[REX_MAX_BENCH_RESULTS];
 static size_t             g_bench_count = 0;
@@ -500,6 +526,7 @@ int rex_run_selftests_and_benchmarks(void) {
     if (test_syscall() != 0)     return 7;
     if (test_vfs() != 0)         return 8;
     if (test_shell() != 0)       return 9;
+    if (test_gfx() != 0)         return 10;
 
     run_benchmarks();
     return 0;

@@ -13,7 +13,7 @@ boot_pml4:
 boot_pdpt:
     .skip 4096
 boot_pd:
-    .skip 4096
+    .skip 16384                   /* 4 x 4 KiB page directories = 4 GiB identity map */
 
 .align 16
 boot_stack_bottom:
@@ -55,15 +55,21 @@ _start:
     or  $0x03, %eax
     mov %eax, boot_pml4
 
-    /* PDPT[0] -> PD | Present | Write */
+    /* PDPT[0..3] -> boot_pd[0..3] | Present | Write (4 GiB total) */
     mov $boot_pd, %eax
     or  $0x03, %eax
     mov %eax, boot_pdpt
+    add $4096, %eax
+    mov %eax, boot_pdpt + 8
+    add $4096, %eax
+    mov %eax, boot_pdpt + 16
+    add $4096, %eax
+    mov %eax, boot_pdpt + 24
 
-    /* Identity-map first 1 GiB using 512 x 2 MiB huge pages */
+    /* Identity-map first 4 GiB using 2048 x 2 MiB huge pages */
     mov $boot_pd, %edi
     mov $0x00000083, %eax         /* Present | Write | PageSize(2MiB) */
-    mov $512, %ecx
+    mov $2048, %ecx
 1:
     mov %eax, (%edi)
     movl $0, 4(%edi)

@@ -81,3 +81,39 @@ void      hal_mmu_flush_tlb(uintptr_t virt);
 
 /* Clean VM shutdown / exit with status code (0 = pass, non-zero = fail) */
 __attribute__((noreturn)) void hal_exit(int code);
+
+/* Linear Framebuffer HAL */
+#define HAL_FB_MAX_W 1024
+#define HAL_FB_MAX_H 768
+
+typedef struct hal_fb_info {
+    uint32_t *addr;
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  pitch;       /* bytes per scanline */
+    uint32_t  bpp;
+    bool      is_hardware; /* true if backed by hardware LFB (e.g., Bochs VBE) */
+} hal_fb_info_t;
+
+bool hal_fb_init(uint32_t width, uint32_t height, hal_fb_info_t *out);
+void hal_fb_present(const uint32_t *backbuffer, uint32_t width, uint32_t height);
+
+/* Input (Keyboard & Mouse) HAL */
+typedef enum hal_input_type {
+    HAL_INPUT_NONE  = 0,
+    HAL_INPUT_KEY   = 1,
+    HAL_INPUT_MOUSE = 2,
+} hal_input_type_t;
+
+typedef struct hal_input_event {
+    hal_input_type_t type;
+    char             ascii;
+    uint8_t          scancode;
+    bool             pressed;
+    int16_t          dx;
+    int16_t          dy;
+    uint8_t          buttons; /* bit0=left, bit1=right, bit2=middle */
+} hal_input_event_t;
+
+void hal_input_init(void);
+bool hal_input_poll(hal_input_event_t *out);

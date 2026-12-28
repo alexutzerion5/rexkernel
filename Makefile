@@ -24,6 +24,8 @@ KERNEL_SRCS := \
 	kernel/syscall.c \
 	kernel/vfs.c \
 	kernel/shell.c \
+	kernel/gfx.c \
+	kernel/font8x16.c \
 	kernel/selftest.c
 
 X86_ASM_SRCS := arch/x86_64/boot.S arch/x86_64/entry.S
