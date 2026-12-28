@@ -1,61 +1,66 @@
-# rexkernel
+# RexOS & RexKernel
 
-A zero-bloat, bare-metal multi-architecture kernel built from scratch in **C23 + hand-tuned assembly**, targeting **x86_64** and **aarch64 (ARM64)** with an extensible Hardware Abstraction Layer (HAL) ready for additional architectures (including a documented `riscv64` stub).
+**RexOS** is a zero-bloat, bare-metal multi-architecture operating system built from scratch in freestanding C23 and hand-tuned GAS assembly on top of **rexkernel**, featuring the **RexDE** compositing desktop environment.
 
-## Architecture & Performance Design
+![RexOS + RexDE running bare-metal on x86_64 in QEMU](screenshots/rexde-x86_64.png)
 
-- **Strict HAL Separation (`include/rex/hal.h`)**: Zero architecture `#ifdef`s in `kernel/`. Architecture backends (`arch/x86_64/`, `arch/aarch64/`, and `arch/riscv64/` stub) implement boot, interrupts/exceptions, 4-level MMU/paging, callee-saved context switching, hardware cycle counters, fast syscall entry, serial UART, and clean VM exit.
-- **O(1) Physical Memory Manager (`kernel/pmm.c`)**: 2-level hierarchical 64-bit bitmap (`__builtin_ctzll`) managing 4 KiB frames with strictly O(1) allocation/deallocation, alignment validation, bounds checks, and double-free detection.
-- **Cache-Line-Aligned Slab/Magazine Allocator (`kernel/slab.c`)**: 8 power-of-2 size classes (`16B..2048B`), 64-byte aligned per-class caches and page headers for O(1) `slab_alloc`/`slab_free` without false sharing or external lookup tables.
-- **4-Level Virtual Memory Abstraction (`kernel/vmm.c`, `arch/*/mmu_*.c`)**:
-  - `x86_64`: 4-level paging (PML4 -> PDPT -> PD -> PT) + `invlpg`.
-  - `aarch64`: 4-level 4 KiB granule translation tables (L0 -> L1 -> L2 -> L3) + `tlbi vaae1is`.
-- **Lock-Free Concurrency & Zero-Copy IPC (`kernel/ringbuf.c`, `include/rex/sync.h`)**:
-  - 64-byte cache-line-padded lock-free **SPSC** and **MPSC** (Vyukov) ring buffers with explicit `Acquire`/`Release` atomic ordering.
-  - Fair 64-byte aligned **ticket spinlock** with `pause` (`x86_64`) / `yield` (`aarch64`) CPU hints.
-- **O(1) Priority-Bitmap Scheduler (`kernel/sched.c`)**: 64 priority levels selected in a single `ctz64` instruction, intrusive O(1) FIFO runqueues, and minimal assembly `hal_context_switch` saving only callee-saved registers (64 bytes = 1 cache line on `x86_64`; `stp`/`ldp` pairs on `aarch64`).
-- **Fast Hardware Syscall & Trap Paths**:
-  - `x86_64`: `IA32_STAR`/`IA32_LSTAR`/`IA32_FMASK` hardware `SYSCALL` entry + 32-vector IDT with full register dumps on fault.
-  - `aarch64`: 2 KiB-aligned EL1 vector table (`VBAR_EL1`) with fast `ESR_EL1.EC == 0x15` (`SVC #0`) dispatch path + full fault register dump.
+## Architecture & Subsystems
 
-## Directory Layout
+### Multi-Architecture Kernel (`rexkernel`)
+- **`x86_64` (`arch/x86_64/`)**: Multiboot1 to 64-bit long mode with 4 GiB 2 MiB-page identity map, GDT/IDT, COM1 UART, `RDTSC`, `LSTAR` `SYSCALL`, PCI BAR0 + Bochs VBE DISPI `1024x768x32bpp` linear framebuffer driver, and PS/2 keyboard & mouse polling drivers.
+- **`aarch64` (`arch/aarch64/`)**: EL2→EL1 entry, 2 KiB `VBAR_EL1` vector table, PL011 UART, `CNTVCT_EL0`, fast `SVC #0` syscall path, and unified `1024x768x32bpp` framebuffer HAL.
+- **`riscv64` (`arch/riscv64/`)**: Documented HAL porting contract and stub for clean future bring-up.
 
-```text
-rexkernel/
-├── Makefile
-├── README.md
-├── include/rex/          # Arch-independent headers & HAL contract
-├── kernel/               # Core kernel (PMM, Slab, VMM, RingBuf, Sched, Syscall, Self-Tests)
-└── arch/
-    ├── x86_64/           # Multiboot1 -> 64-bit long mode, GDT/IDT, COM1, RDTSC, SYSCALL, 4-level MMU
-    ├── aarch64/          # QEMU virt EL1, VBAR_EL1, PL011 UART, CNTVCT_EL0, SVC, 4KB-granule MMU
-    └── riscv64/          # Porting guide & documented HAL stub
-```
+### Core OS Services (`kernel/`)
+- **Memory Management**:
+  - `pmm.c`: O(1) 2-level hierarchical bitmap physical frame allocator (4 KiB frames).
+  - `slab.c`: 64-byte cache-line-aligned slab allocator across 8 power-of-2 size classes (`16 B .. 2048 B`) with per-class live telemetry.
+  - `vmm.c`: 4-level page-table mapping, translation, flags, unmapping, and TLB invalidation (`invlpg` / `tlbi vaae1is`).
+- **Concurrency & Scheduling**:
+  - `include/rex/sync.h`: Fair 64-byte-aligned ticket spinlocks (`Acquire`/`Release` + `pause`/`yield`).
+  - `ringbuf.c`: Lock-free SPSC and Vyukov MPSC ring buffers.
+  - `sched.c`: O(1) 64-level priority-bitmap scheduler (`__builtin_ctzll`) with callee-saved assembly context switching.
+- **Hierarchical VFS & RamFS (`vfs.c`)**:
+  - Full in-memory tree supporting directories, regular files, and dynamic `/proc` virtual files (`/proc/meminfo`, `/proc/sched`, `/proc/uptime`, `/etc/os-release`, `/etc/hostname`, `/home/alex/welcome.txt`, `/home/alex/architecture.txt`).
+- **Interactive Kernel Shell — `rexsh` (`shell.c`)**:
+  - Pluggable output sink (serial UART or `RexTerm` GUI window) with commands: `help`, `uname`, `version`, `pwd`, `cd`, `ls`, `cat`, `write`, `mkdir`, `rm`, `ps`, `mem`, `uptime`, `bench`, `echo`, `hexdump`, `clear`.
 
-## Toolchain & Build Commands
+### 2D Graphics & `RexDE` Compositing Desktop (`gfx.c`, `font8x16.c`, `de.c`)
+- Double-buffered 32-bit ARGB rasterizer with 64-bit blits, clipping rectangles, hairline borders, rounded rectangles, alpha-blended drop shadows, sparklines, and a crisp 8×16 monospace ASCII bitmap font.
+- Z-ordered window manager with top status bar (live PMM, thread count, uptime), minimal bottom dock, draggable windows, mouse cursor rendering, and keyboard routing.
+- **4 Live Built-in Apps**:
+  1. **RexTerm**: Live terminal backed by `rexsh` (pre-runs `uname`, `ls /`, `cat /etc/os-release`, `ps`, and accepts live keyboard input).
+  2. **System Monitor**: Live PMM usage bar, 8-class Slab breakdown, live scheduler thread table, and hardware-counter telemetry sparkline.
+  3. **File Explorer**: Live RamFS/VFS browser across `/`, `/etc`, `/proc`, and `/home/alex` with live file preview.
+  4. **Kernel Benchmarks**: Live hardware-counter (`RDTSC` / `CNTVCT_EL0`) latency results and relative bars.
 
-Built with **Clang 19 + LLD 19** (`-std=c23 -ffreestanding -O2 -Wall -Wextra -Werror`) and tested in **QEMU 10**.
+## Build, Test & Run
 
+### Prerequisites
+- `clang` (C23), `ld.lld`, `llvm-objcopy`, `make`
+- `qemu-system-x86_64`, `qemu-system-aarch64`
+- `python3` + `Pillow` (for `make screenshot-x86_64`)
+
+### Commands
 ```bash
-make build-x86_64   # Cross-compile x86_64 kernel (build/rexkernel-x86_64.elf)
-make build-aarch64  # Cross-compile aarch64 kernel (build/rexkernel-aarch64.elf)
-make test-x86_64    # Boot x86_64 in QEMU, run self-tests & RDTSC benchmarks
-make test-aarch64   # Boot aarch64 in QEMU virt, run self-tests & CNTVCT_EL0 benchmarks
-make test           # Build & verify both architectures end-to-end
-make clean          # Remove build artifacts
+make test               # Build & run all 11 self-tests + microbenchmarks on x86_64 and aarch64
+make test-x86_64        # Run x86_64 QEMU test suite only
+make test-aarch64       # Run aarch64 QEMU test suite only
+make screenshot-x86_64  # Boot RexDE in QEMU (-vga std) and capture screenshots/rexde-x86_64.png
+make run-gui-x86_64     # Launch RexOS + RexDE interactively in QEMU
 ```
 
-## Observed QEMU Self-Test & Microbenchmark Results
+## Observed QEMU Microbenchmarks
 
-All 7 kernel self-test suites (PMM, Slab, VMM, Concurrency, O(1) Scheduler, Timer Monotonicity, Hardware Syscall) pass on both architectures and exit with status `0`.
+Measured under QEMU TCG emulation (`make clean && make test`; `x86_64` `RDTSC` at 1.0 GHz nominal, `aarch64` `CNTVCT_EL0` at 62.5 MHz):
 
-| Benchmark | x86_64 (`RDTSC` ticks/op, 1.0 GHz nominal) | aarch64 (`CNTVCT_EL0` ticks/op, 62.5 MHz) |
-|---|---:|---:|
-| PMM frame alloc+free (10k ops) | ~186.12 | ~5.83 |
-| Slab 64B alloc+free (50k ops) | ~156.19 | ~6.04 |
-| Lock-free SPSC push+pop (50k ops) | ~98.93 | ~6.42 |
-| Lock-free MPSC push+pop (50k ops) | ~155.67 | ~5.32 |
-| Context switch `sched_yield` (20k ops) | ~155.25 | ~4.15 |
-| Hardware syscall round-trip `SYS_IPC_PING` (20k ops) | ~334.92 | ~68.39 |
+| Benchmark | `x86_64` (ticks/op) | `aarch64` (ticks/op) | Ops |
+| --- | ---: | ---: | ---: |
+| PMM frame alloc + free | 156.52 | 5.95 | 10,000 |
+| Slab 64B alloc + free | 158.94 | 5.71 | 50,000 |
+| Lock-free SPSC push + pop | 101.23 | 4.22 | 50,000 |
+| Lock-free MPSC push + pop | 124.97 | 5.08 | 50,000 |
+| Context switch (`sched_yield`) | 185.40 | 4.19 | 20,000 |
+| Syscall round-trip (`SYS_IPC_PING`) | 643.27 | 58.87 | 20,000 |
 
-*(Measured under QEMU TCG emulation; note `aarch64` `CNTVCT_EL0` runs at 62.5 MHz — 16 ns/tick — while `x86_64` `RDTSC` ticks at ~1 GHz nominal.)*
+All 11 self-tests pass on both `x86_64` and `aarch64` with zero compiler warnings (`-Wall -Wextra -Werror`) and exit code `0`.
